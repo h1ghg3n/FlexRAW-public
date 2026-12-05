@@ -3,6 +3,8 @@
 #include <stdexcept>
 #include <utility>
 
+#include "preview_context.h"
+
 namespace flexraw::core::orchestration
 {
 namespace
@@ -46,9 +48,33 @@ void PreviewPipelineWorker::process(PreviewWorkItem workItem)
             return;
         }
 
+        if (workItem.request.detailRegion.has_value())
+        {
+            PreviewPipelineResult detail =
+                m_pipeline->render(workItem.request, PreviewTier::Standard, workItem.cancellationToken);
+            if (isCancelled(workItem))
+            {
+                return;
+            }
+            if (detail.hasError())
+            {
+                emit workFailed(makeIssue(workItem, detail.error()));
+                return;
+            }
+            publishFrame(workItem, PreviewTier::Standard, std::move(detail.value()));
+            if (!isCancelled(workItem))
+            {
+                emit workCompleted(workItem.requestId);
+            }
+            return;
+        }
+
         bool hasUsableFrame = false;
-        const bool renderThumbnail = workItem.request.source.kind != types::SupportedFileKind::Raw ||
-                                     workItem.request.progression == PreviewProgression::Progressive;
+        const bool renderThumbnail = !workItem.request.requireVerifiedRasterSource &&
+                                     workItem.request.localMasks.masks.empty() &&
+                                     workItem.request.source.kind != types::SupportedFileKind::RasterImage &&
+                                     (workItem.request.source.kind != types::SupportedFileKind::Raw ||
+                                      workItem.request.progression == PreviewProgression::Progressive);
 
         if (renderThumbnail)
         {
@@ -76,7 +102,9 @@ void PreviewPipelineWorker::process(PreviewWorkItem workItem)
             }
         }
 
-        if (workItem.request.source.kind == types::SupportedFileKind::Raw)
+        if (workItem.request.source.kind == types::SupportedFileKind::Raw ||
+            workItem.request.source.kind == types::SupportedFileKind::RasterImage ||
+            !workItem.request.localMasks.masks.empty() || workItem.request.requireVerifiedRasterSource)
         {
             PreviewPipelineResult standard =
                 m_pipeline->render(workItem.request, PreviewTier::Standard, workItem.cancellationToken);
@@ -151,6 +179,15 @@ void PreviewPipelineWorker::publishFrame(PreviewWorkItem& workItem, PreviewTier 
         std::move(frame.histogram),
         std::move(frame.clipping),
         frame.stats,
+        std::move(frame.hardClippingMap),
+        frame.sourceSize,
+        frame.editableSourceGeometry,
+        workItem.request.sourceReadContext,
+        frame.sourceBinding,
+        frame.samplingGeometry,
+        capturePreviewContext(workItem.request, workItem.requestId),
+        std::nullopt,
+        workItem.request.exactParent,
     });
 }
 
@@ -165,6 +202,7 @@ PreviewIssue PreviewPipelineWorker::makeIssue(const PreviewWorkItem& workItem, t
         workItem.request.source.path,
         workItem.request.previewSequence,
         std::move(error),
+        capturePreviewContext(workItem.request, workItem.requestId),
     };
 }
 

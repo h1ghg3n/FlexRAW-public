@@ -23,6 +23,19 @@ TEST(EditorClientProjectionTest, PreservesEveryHslChannelAcrossClientBoundary)
     EXPECT_EQ(fromClientDevelopParams(snapshot), params);
 }
 
+TEST(EditorClientProjectionTest, PreservesGeometryRecipeAcrossClientBoundary)
+{
+    types::DevelopParams params;
+    params.rightAngleRotation = types::RightAngleRotation::Rotate180;
+    params.crop = {0.1, 0.2, 0.8, 0.9};
+
+    const client::EditorDevelopParams snapshot = toClientDevelopParams(params);
+
+    EXPECT_EQ(params.rightAngleRotation, snapshot.rightAngleRotation);
+    EXPECT_EQ(params.crop, snapshot.crop);
+    EXPECT_EQ(params, fromClientDevelopParams(snapshot));
+}
+
 TEST(EditorClientProjectionTest, RoundTripsEverySourceBindingState)
 {
     constexpr std::array mappings{

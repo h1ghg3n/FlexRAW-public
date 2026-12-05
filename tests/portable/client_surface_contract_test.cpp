@@ -20,9 +20,11 @@
 #include "display_frame.h"
 #include "editor_client.h"
 #include "editor_event_client.h"
+#include "editor_recipe_client.h"
 #include "export_client.h"
 #include "export_defaults_client.h"
 #include "folder_import_client.h"
+#include "preset_client.h"
 #include "preview_presentation_client.h"
 #include "source_resolution_client.h"
 #include "worker_health_client.h"
@@ -68,14 +70,17 @@ static_assert(std::is_abstract_v<ICatalogThumbnailClient>);
 static_assert(std::is_abstract_v<ICatalogThumbnailEventSource>);
 static_assert(std::is_abstract_v<IEditorClient>);
 static_assert(std::is_abstract_v<IEditorStateEventSource>);
+static_assert(std::is_abstract_v<IEditorRecipeClient>);
 static_assert(std::is_abstract_v<IExportClient>);
 static_assert(std::is_abstract_v<IExportDefaultsClient>);
 static_assert(std::is_abstract_v<IExportEventSource>);
 static_assert(std::is_abstract_v<IFolderImportClient>);
 static_assert(std::is_abstract_v<IFolderImportEventSource>);
 static_assert(std::is_abstract_v<IPreviewComparisonClient>);
+static_assert(std::is_abstract_v<IPreviewDetailClient>);
 static_assert(std::is_abstract_v<IPreviewPresentationClient>);
 static_assert(std::is_abstract_v<IPreviewPresentationEventSource>);
+static_assert(std::is_abstract_v<IPresetClient>);
 static_assert(std::is_abstract_v<ISourceResolutionClient>);
 static_assert(std::is_abstract_v<ISourceResolutionEventSource>);
 static_assert(std::is_abstract_v<IWorkerHealthClient>);
@@ -86,6 +91,7 @@ TEST(ClientSurfaceContractTest, PreservesFixedWidthIdentityAndBoundedPageDefault
 {
     static_assert(std::is_same_v<decltype(ClientPhotoId::value), std::int64_t>);
     static_assert(std::is_same_v<decltype(ClientProjectId::value), std::int64_t>);
+    static_assert(std::is_same_v<decltype(ClientPresetId::value), std::int64_t>);
     static_assert(std::is_same_v<decltype(WorkerHealthProbeId::value), std::uint64_t>);
 
     EXPECT_EQ(100, DefaultCatalogPhotoPageSize);
@@ -142,6 +148,42 @@ TEST(ClientSurfaceContractTest, PreservesSuccessAndTypedFailureWithoutFrameworkT
     ASSERT_TRUE(failure.hasError());
     EXPECT_EQ(ClientErrorCode::Conflict, failure.error().code);
     EXPECT_EQ("revision conflict", failure.error().technicalMessage);
+}
+
+TEST(ClientSurfaceContractTest, KeepsHardAndNearPreviewClippingSeparate)
+{
+    PreviewClippingSnapshot clipping;
+    clipping.shadowPixelCount = 1;
+    clipping.highlightPixelCount = 2;
+    clipping.pixelCount = 100;
+    clipping.nearShadowPixelCount = 3;
+    clipping.nearHighlightPixelCount = 4;
+
+    EXPECT_EQ(1U, clipping.shadowPixelCount);
+    EXPECT_EQ(2U, clipping.highlightPixelCount);
+    EXPECT_EQ(100U, clipping.pixelCount);
+    EXPECT_EQ(3U, clipping.nearShadowPixelCount);
+    EXPECT_EQ(4U, clipping.nearHighlightPixelCount);
+}
+
+TEST(ClientSurfaceContractTest, KeepsSourcePixelGeometryFrontendNeutral)
+{
+    const PreviewSourceGeometry geometry{8256, 5504};
+
+    EXPECT_EQ(8256U, geometry.width);
+    EXPECT_EQ(5504U, geometry.height);
+}
+
+TEST(ClientSurfaceContractTest, BindsBoundedSourceDetailToFinalFrameIdentity)
+{
+    const SetPreviewDetailCommand command{true, PreviewRequestId{31}, PreviewSourceRegion{120, 80, 640, 480}};
+    const PreviewDetailCommandState state{true, PreviewRequestId{32}, command.sourceFrameRequestId, command.region};
+
+    EXPECT_EQ(PreviewRequestId{31}, command.sourceFrameRequestId);
+    ASSERT_TRUE(state.activeRequestId.has_value());
+    EXPECT_EQ(PreviewRequestId{32}, *state.activeRequestId);
+    ASSERT_TRUE(state.region.has_value());
+    EXPECT_EQ(PreviewSourceRegion({120, 80, 640, 480}), *state.region);
 }
 
 TEST(ClientSurfaceContractTest, SubscriptionHandleMakesUnsubscribeIdempotent)

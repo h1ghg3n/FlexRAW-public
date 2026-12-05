@@ -21,6 +21,13 @@ target_sources(flexraw_core_develop_processing PRIVATE
     develop_processing_detail.h
     hsl_processing.cpp
     hsl_processing.h
+    local_mask_processing.cpp
+    local_mask_processing.h
+    local_mask_document.cpp
+    local_mask_document.h
+    local_exposure_field.cpp
+    local_exposure_field.h
+    local_exposure_field_detail.h
 )
 
 target_include_directories(flexraw_core_develop_processing PUBLIC

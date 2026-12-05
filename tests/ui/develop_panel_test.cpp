@@ -2,6 +2,7 @@
 #include <QComboBox>
 #include <QGroupBox>
 #include <QLabel>
+#include <QLayout>
 #include <QObject>
 #include <QScrollArea>
 #include <QSlider>
@@ -14,11 +15,44 @@
 #include "clipping.h"
 #include "develop_panel.h"
 #include "hsl_mixer_widget.h"
+#include "preset_panel.h"
 
 namespace flexraw::ui::editor
 {
 namespace
 {
+
+TEST(DevelopPanelTest, HostsPresetPanelInsideScrollableContent)
+{
+    DevelopPanel panel;
+    auto* presetPanel = new PresetPanel();
+
+    panel.setPresetPanel(presetPanel);
+
+    QScrollArea* scrollArea = panel.findChild<QScrollArea*>(QStringLiteral("adjustmentsScrollArea"));
+    ASSERT_NE(nullptr, scrollArea);
+    ASSERT_NE(nullptr, scrollArea->widget());
+    ASSERT_NE(nullptr, scrollArea->widget()->layout());
+    EXPECT_TRUE(scrollArea->widget()->isAncestorOf(presetPanel));
+    EXPECT_EQ(0, scrollArea->widget()->layout()->indexOf(presetPanel));
+}
+
+TEST(DevelopPanelTest, DisablesAdjustmentsWithoutDisablingHostedPreset)
+{
+    DevelopPanel panel;
+    auto* presetPanel = new PresetPanel();
+    panel.setPresetPanel(presetPanel);
+
+    panel.setAdjustmentControlsEnabled(false);
+
+    QWidget* adjustmentGroup = panel.findChild<QWidget*>(QStringLiteral("lightGroup"));
+    QWidget* resetButton = panel.findChild<QWidget*>(QStringLiteral("resetDevelopButton"));
+    ASSERT_NE(nullptr, adjustmentGroup);
+    ASSERT_NE(nullptr, resetButton);
+    EXPECT_TRUE(presetPanel->isEnabled());
+    EXPECT_FALSE(adjustmentGroup->isEnabled());
+    EXPECT_FALSE(resetButton->isEnabled());
+}
 
 TEST(DevelopPanelTest, ShowsClippingPercentagesBesideHistogramAndClearsTogether)
 {
@@ -31,12 +65,31 @@ TEST(DevelopPanelTest, ShowsClippingPercentagesBesideHistogramAndClearsTogether)
     EXPECT_EQ(QObject::tr("H —"), highlight->text());
     EXPECT_FALSE(shadow->property("clippingActive").toBool());
     EXPECT_FALSE(highlight->property("clippingActive").toBool());
+    EXPECT_EQ(QStringLiteral("unavailable"), shadow->property("clippingState").toString());
+    EXPECT_EQ(QStringLiteral("unavailable"), highlight->property("clippingState").toString());
 
     panel.setClippingSummary({0, 0, 10000});
     EXPECT_EQ(QObject::tr("S 0.0%"), shadow->text());
     EXPECT_EQ(QObject::tr("H 0.0%"), highlight->text());
     EXPECT_FALSE(shadow->property("clippingActive").toBool());
     EXPECT_FALSE(highlight->property("clippingActive").toBool());
+    EXPECT_EQ(QStringLiteral("none"), shadow->property("clippingState").toString());
+    EXPECT_EQ(QStringLiteral("none"), highlight->property("clippingState").toString());
+
+    panel.setClippingSummary({1, 1, 0, 1, 1});
+    EXPECT_EQ(QObject::tr("S —"), shadow->text());
+    EXPECT_EQ(QObject::tr("H —"), highlight->text());
+    EXPECT_EQ(QStringLiteral("unavailable"), shadow->property("clippingState").toString());
+    EXPECT_EQ(QStringLiteral("unavailable"), highlight->property("clippingState").toString());
+
+    panel.setClippingSummary({0, 0, 10000, 1, 1250});
+    EXPECT_EQ(QObject::tr("S △ <0.1%"), shadow->text());
+    EXPECT_EQ(QObject::tr("H △ 12.5%"), highlight->text());
+    EXPECT_EQ(QStringLiteral("near"), shadow->property("clippingState").toString());
+    EXPECT_EQ(QStringLiteral("near"), highlight->property("clippingState").toString());
+    EXPECT_TRUE(shadow->property("clippingActive").toBool());
+    EXPECT_TRUE(highlight->property("clippingActive").toBool());
+    EXPECT_TRUE(shadow->styleSheet().contains(QStringLiteral("#b57e00")));
 
     QSlider* exposureSlider = panel.findChild<QSlider*>(QStringLiteral("exposureSlider"));
     ASSERT_NE(nullptr, exposureSlider);
@@ -45,18 +98,26 @@ TEST(DevelopPanelTest, ShowsClippingPercentagesBesideHistogramAndClearsTogether)
     EXPECT_EQ(QObject::tr("H …"), highlight->text());
     EXPECT_FALSE(shadow->property("clippingActive").toBool());
     EXPECT_FALSE(highlight->property("clippingActive").toBool());
+    EXPECT_EQ(QStringLiteral("pending"), shadow->property("clippingState").toString());
+    EXPECT_EQ(QStringLiteral("pending"), highlight->property("clippingState").toString());
 
-    panel.setClippingSummary({1, 1250, 10000});
+    panel.setClippingSummary({1, 1250, 10000, 22, 88});
 
-    EXPECT_EQ(QObject::tr("S <0.1%"), shadow->text());
-    EXPECT_EQ(QObject::tr("H 12.5%"), highlight->text());
+    EXPECT_EQ(QObject::tr("S ! <0.1%"), shadow->text());
+    EXPECT_EQ(QObject::tr("H ! 12.5%"), highlight->text());
     EXPECT_TRUE(shadow->property("clippingActive").toBool());
     EXPECT_TRUE(highlight->property("clippingActive").toBool());
+    EXPECT_EQ(QStringLiteral("hard"), shadow->property("clippingState").toString());
+    EXPECT_EQ(QStringLiteral("hard"), highlight->property("clippingState").toString());
     EXPECT_TRUE(shadow->styleSheet().contains(QStringLiteral("#3874d6")));
     EXPECT_TRUE(highlight->styleSheet().contains(QStringLiteral("#e14943")));
     EXPECT_TRUE(highlight->styleSheet().contains(QStringLiteral("color: white")));
     EXPECT_TRUE(shadow->toolTip().contains(QStringLiteral("1")));
+    EXPECT_TRUE(shadow->toolTip().contains(QStringLiteral("22")));
     EXPECT_TRUE(highlight->toolTip().contains(QStringLiteral("1250")));
+    EXPECT_TRUE(highlight->toolTip().contains(QStringLiteral("88")));
+    EXPECT_EQ(shadow->toolTip(), shadow->accessibleDescription());
+    EXPECT_EQ(highlight->toolTip(), highlight->accessibleDescription());
 
     panel.clearHistogram();
 
@@ -64,6 +125,8 @@ TEST(DevelopPanelTest, ShowsClippingPercentagesBesideHistogramAndClearsTogether)
     EXPECT_EQ(QObject::tr("H —"), highlight->text());
     EXPECT_FALSE(shadow->property("clippingActive").toBool());
     EXPECT_FALSE(highlight->property("clippingActive").toBool());
+    EXPECT_EQ(QStringLiteral("unavailable"), shadow->property("clippingState").toString());
+    EXPECT_EQ(QStringLiteral("unavailable"), highlight->property("clippingState").toString());
     EXPECT_TRUE(shadow->styleSheet().isEmpty());
     EXPECT_TRUE(highlight->styleSheet().isEmpty());
 }

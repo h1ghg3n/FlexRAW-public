@@ -31,6 +31,7 @@ namespace
     request.sourcePath = sourcePath;
     request.outputPath = outputPath;
     request.developParams.exposureEv = 0.75F;
+    request.developParams.crop = {0.1, 0.2, 0.8, 0.9};
     request.outputOptions.jpegQuality = 91;
     return request;
 }
@@ -69,6 +70,7 @@ TEST(RemoteRenderRequestMapperTest, MapsUnicodeAbsolutePathsAndPreservesProcessi
     EXPECT_EQ(QStringLiteral("originals/한글/사진.ARW"), result.value().sourceRelativePath);
     EXPECT_EQ(QStringLiteral("exports/결과/사진.jpg"), result.value().outputRelativePath);
     EXPECT_FLOAT_EQ(0.75F, result.value().developParams.exposureEv);
+    EXPECT_EQ((core::types::NormalizedCrop{0.1, 0.2, 0.8, 0.9}), result.value().developParams.crop);
     EXPECT_EQ(91, result.value().outputOptions.jpegQuality);
 }
 

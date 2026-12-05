@@ -130,6 +130,10 @@ using ProjectedPlacementResult =
         std::move(developParams),
         fromClientOptions(request.options),
         request.useDefaultDevelopParamsWhenCatalogPhotoMissing,
+        request.recipeOverride ? std::optional{core::types::DevelopRecipe{
+                                     core::orchestration::fromClientDevelopParams(request.recipeOverride->params),
+                                     request.recipeOverride->sourceFixedLocalMasks}}
+                               : std::nullopt,
     };
 }
 

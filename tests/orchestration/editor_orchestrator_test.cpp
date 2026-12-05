@@ -157,6 +157,42 @@ private:
     std::vector<PreviewRequest> m_requests;
 };
 
+class DetailPreviewPipeline final : public IPreviewPipeline
+{
+public:
+    // 목적: Final source identity와 exact detail geometry를 deterministic하게 생성
+    // 입력: request: optional detail region, tier/cancellationToken: test에서 사용하지 않음
+    // 출력: normal frame은 source geometry, detail frame은 요청 크기를 가진 결과
+    [[nodiscard]] PreviewPipelineResult render(const PreviewRequest& request,
+                                               PreviewTier,
+                                               const types::CancellationToken&) override
+    {
+        {
+            const std::scoped_lock lock(m_mutex);
+            m_requests.push_back(request);
+        }
+        const QSize frameSize = request.detailRegion.has_value() ? QSize{static_cast<int>(request.detailRegion->width),
+                                                                         static_cast<int>(request.detailRegion->height)}
+                                                                 : QSize{1, 1};
+        QImage image(frameSize, QImage::Format_RGBA8888);
+        image.fill(Qt::black);
+        return PreviewPipelineResult::success({image, {}, {}, {}, {}, QSize{1000, 800}});
+    }
+
+    // 목적: worker가 기록한 normal/detail request snapshot 반환
+    // 입력: 없음
+    // 출력: thread-safe request 복사본
+    [[nodiscard]] std::vector<PreviewRequest> requests() const
+    {
+        const std::scoped_lock lock(m_mutex);
+        return m_requests;
+    }
+
+private:
+    mutable std::mutex m_mutex;
+    std::vector<PreviewRequest> m_requests;
+};
+
 // 목적: Qt timer event를 처리하면서 recording pipeline의 request 수가 목표에 도달할 때까지 대기
 // 입력: pipeline: 관찰할 recording pipeline, expectedCount: 목표 request 수, timeoutMs: 제한 시간
 // 출력: 제한 시간 안에 목표 수에 도달하면 true
@@ -179,6 +215,30 @@ private:
     }
 
     return pipeline.requests().size() >= expectedCount;
+}
+
+// 목적: Qt event를 처리하며 Editor persistence state가 기대값에 도달할 때까지 대기
+// 입력: editorClient: 관찰할 Runtime owner, expected: 목표 상태, timeoutMs: 제한 시간
+// 출력: 제한 시간 안에 목표 상태에 도달하면 true
+[[nodiscard]] bool waitForPersistenceState(const client::IEditorClient& editorClient,
+                                           client::EditorPersistenceState expected,
+                                           int timeoutMs = 2500)
+{
+    QElapsedTimer timeout;
+    timeout.start();
+
+    while (timeout.elapsed() < timeoutMs)
+    {
+        if (editorClient.editorSnapshot().persistenceState == expected)
+        {
+            return true;
+        }
+
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        QThread::msleep(1);
+    }
+
+    return editorClient.editorSnapshot().persistenceState == expected;
 }
 
 class BlockingEditorPreviewPipeline final : public IPreviewPipeline
@@ -746,6 +806,193 @@ TEST(EditorOrchestratorTest, ExecutesQtFreeEditorCommandsWithoutPreviewTarget)
     EXPECT_TRUE(pipelineObserver->requests().empty());
 }
 
+TEST(EditorOrchestratorTest, AutoSavesLatestDevelopStateAfterDebounce)
+{
+    (void)test::application();
+    EditorTestCatalog catalog;
+    ASSERT_TRUE(catalog.isValid());
+    PreviewOrchestrator previewOrchestrator(std::make_unique<RecordingPreviewPipeline>());
+    EditorOrchestrator editor(previewOrchestrator, catalog.orchestrator(), client::EditorPersistenceMode::AutoSave);
+    const std::optional<catalog::CatalogEntry> entry =
+        catalog.createEntry(QStringLiteral("autosave-latest.bmp"), types::SupportedFileKind::RasterImage);
+    ASSERT_TRUE(entry.has_value());
+    const EditorStateResult selected = editor.activatePhoto(*entry, QSize{});
+    ASSERT_TRUE(selected.hasValue());
+
+    types::DevelopParams first;
+    first.exposureEv = 0.25F;
+    ASSERT_TRUE(editor.updateDevelopParams(first, QSize{}));
+    types::DevelopParams latest = first;
+    latest.contrast = 0.4F;
+    ASSERT_TRUE(editor.updateDevelopParams(latest, QSize{}));
+    EXPECT_EQ(client::EditorPersistenceState::Pending, editor.editorSnapshot().persistenceState);
+
+    ASSERT_TRUE(waitForPersistenceState(editor, client::EditorPersistenceState::Clean));
+    const CatalogPhotoStateResult persisted = catalog.orchestrator().resolvePhoto(selected.value().photo.photoId);
+    ASSERT_TRUE(persisted.hasValue());
+    EXPECT_EQ(latest, persisted.value().developParams);
+    EXPECT_EQ(1U, persisted.value().persistedRevision);
+    EXPECT_FALSE(editor.editorSnapshot().dirty);
+}
+
+TEST(EditorOrchestratorTest, FlushesAutoSaveBeforeSelectingAnotherPhoto)
+{
+    (void)test::application();
+    EditorTestCatalog catalog;
+    ASSERT_TRUE(catalog.isValid());
+    PreviewOrchestrator previewOrchestrator(std::make_unique<RecordingPreviewPipeline>());
+    EditorOrchestrator editor(previewOrchestrator, catalog.orchestrator(), client::EditorPersistenceMode::AutoSave);
+    const std::optional<catalog::CatalogEntry> firstEntry =
+        catalog.createEntry(QStringLiteral("autosave-first.bmp"), types::SupportedFileKind::RasterImage);
+    const std::optional<catalog::CatalogEntry> secondEntry =
+        catalog.createEntry(QStringLiteral("autosave-second.bmp"), types::SupportedFileKind::RasterImage);
+    ASSERT_TRUE(firstEntry.has_value());
+    ASSERT_TRUE(secondEntry.has_value());
+    const EditorStateResult firstSelection = editor.activatePhoto(*firstEntry, QSize{});
+    ASSERT_TRUE(firstSelection.hasValue());
+
+    types::DevelopParams params;
+    params.exposureEv = -0.5F;
+    ASSERT_TRUE(editor.updateDevelopParams(params, QSize{}));
+    ASSERT_TRUE(editor.activatePhoto(*secondEntry, QSize{}).hasValue());
+
+    const CatalogPhotoStateResult persisted = catalog.orchestrator().resolvePhoto(firstSelection.value().photo.photoId);
+    ASSERT_TRUE(persisted.hasValue());
+    EXPECT_EQ(params, persisted.value().developParams);
+    EXPECT_EQ(1U, persisted.value().persistedRevision);
+    EXPECT_EQ(client::EditorPersistenceState::Clean, editor.editorSnapshot().persistenceState);
+}
+
+TEST(EditorOrchestratorTest, DefersAutoSaveUntilActiveAdjustmentEnds)
+{
+    (void)test::application();
+    EditorTestCatalog catalog;
+    ASSERT_TRUE(catalog.isValid());
+    PreviewOrchestrator previewOrchestrator(std::make_unique<RecordingPreviewPipeline>());
+    EditorOrchestrator editor(previewOrchestrator, catalog.orchestrator(), client::EditorPersistenceMode::AutoSave);
+    const std::optional<catalog::CatalogEntry> entry =
+        catalog.createEntry(QStringLiteral("autosave-adjustment.bmp"), types::SupportedFileKind::RasterImage);
+    ASSERT_TRUE(entry.has_value());
+    const EditorStateResult selected = editor.activatePhoto(*entry, QSize{});
+    ASSERT_TRUE(selected.hasValue());
+
+    ASSERT_TRUE(editor.beginAdjustment().hasValue());
+    types::DevelopParams params;
+    params.exposureEv = 0.5F;
+    ASSERT_TRUE(editor.updateDevelopParams(params, QSize{}));
+    QElapsedTimer hold;
+    hold.start();
+    while (hold.elapsed() < 900)
+    {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        QThread::msleep(1);
+    }
+    EXPECT_EQ(0U, editor.editorSnapshot().persistedRevision.value);
+    EXPECT_EQ(client::EditorPersistenceState::Pending, editor.editorSnapshot().persistenceState);
+
+    ASSERT_TRUE(editor.endAdjustment().hasValue());
+    ASSERT_TRUE(waitForPersistenceState(editor, client::EditorPersistenceState::Clean));
+    EXPECT_EQ(1U, editor.editorSnapshot().persistedRevision.value);
+}
+
+TEST(EditorOrchestratorTest, PreservesDirtyStateWhenAutoSaveRevisionConflicts)
+{
+    (void)test::application();
+    EditorTestCatalog catalog;
+    ASSERT_TRUE(catalog.isValid());
+    PreviewOrchestrator previewOrchestrator(std::make_unique<RecordingPreviewPipeline>());
+    EditorOrchestrator editor(previewOrchestrator, catalog.orchestrator(), client::EditorPersistenceMode::AutoSave);
+    const std::optional<catalog::CatalogEntry> entry =
+        catalog.createEntry(QStringLiteral("autosave-conflict.bmp"), types::SupportedFileKind::RasterImage);
+    ASSERT_TRUE(entry.has_value());
+    const EditorStateResult selected = editor.activatePhoto(*entry, QSize{});
+    ASSERT_TRUE(selected.hasValue());
+
+    types::DevelopParams local;
+    local.exposureEv = 0.75F;
+    ASSERT_TRUE(editor.updateDevelopParams(local, QSize{}));
+    types::DevelopParams external;
+    external.exposureEv = -0.75F;
+    ASSERT_TRUE(catalog.orchestrator()
+                    .saveDevelopState(selected.value().photo.photoId, external, selected.value().persistedRevision)
+                    .hasValue());
+
+    ASSERT_TRUE(waitForPersistenceState(editor, client::EditorPersistenceState::Failed));
+    const client::EditorSnapshot snapshot = editor.editorSnapshot();
+    ASSERT_TRUE(snapshot.persistenceError.has_value());
+    EXPECT_EQ(client::ClientErrorCode::Conflict, snapshot.persistenceError->code);
+    EXPECT_TRUE(snapshot.dirty);
+    EXPECT_EQ(local, fromClientDevelopParams(snapshot.params));
+}
+
+// 목적: AutoSave flush 충돌이 사진 전환과 선택 해제에서 편집 및 저장 데이터를 보존하는지 검증
+// 입력: local dirty state와 다른 writer가 저장한 더 최신 Catalog revision
+// 출력: 두 command의 Conflict, 기존 selection과 dirty state 및 persisted data 보존 확인
+TEST(EditorOrchestratorTest, PreservesSelectionWhenAutoSaveFlushConflicts)
+{
+    (void)test::application();
+    EditorTestCatalog catalog;
+    ASSERT_TRUE(catalog.isValid());
+    PreviewOrchestrator previewOrchestrator(std::make_unique<RecordingPreviewPipeline>());
+    EditorOrchestrator editor(previewOrchestrator, catalog.orchestrator(), client::EditorPersistenceMode::AutoSave);
+    client::IEditorClient& editorClient = editor;
+    const std::optional<catalog::CatalogEntry> firstEntry =
+        catalog.createEntry(QStringLiteral("autosave-flush-first.bmp"), types::SupportedFileKind::RasterImage);
+    const std::optional<catalog::CatalogEntry> secondEntry =
+        catalog.createEntry(QStringLiteral("autosave-flush-second.bmp"), types::SupportedFileKind::RasterImage);
+    ASSERT_TRUE(firstEntry.has_value());
+    ASSERT_TRUE(secondEntry.has_value());
+    const EditorStateResult selected = editor.activatePhoto(*firstEntry, QSize{});
+    ASSERT_TRUE(selected.hasValue());
+    const CatalogPhotoRegistrationResult secondPhoto = catalog.orchestrator().registerPhoto(*secondEntry);
+    ASSERT_TRUE(secondPhoto.hasValue());
+
+    types::DevelopParams local;
+    local.exposureEv = 0.75F;
+    ASSERT_TRUE(editor.updateDevelopParams(local, QSize{}));
+    types::DevelopParams external;
+    external.exposureEv = -0.75F;
+    ASSERT_TRUE(catalog.orchestrator()
+                    .saveDevelopState(selected.value().photo.photoId, external, selected.value().persistedRevision)
+                    .hasValue());
+
+    const client::EditorResult switched = editorClient.selectPhoto({client::ClientPhotoId{secondPhoto.value().value}});
+    ASSERT_TRUE(switched.hasError());
+    EXPECT_EQ(client::ClientErrorCode::Conflict, switched.error().code);
+    const client::EditorSnapshot afterSwitch = editorClient.editorSnapshot();
+    EXPECT_TRUE(afterSwitch.hasSelection);
+    EXPECT_EQ(selected.value().photo.photoId.value, afterSwitch.photoId.value);
+    EXPECT_TRUE(afterSwitch.dirty);
+    EXPECT_EQ(local, fromClientDevelopParams(afterSwitch.params));
+    EXPECT_EQ(client::EditorPersistenceState::Failed, afterSwitch.persistenceState);
+    ASSERT_TRUE(afterSwitch.persistenceError.has_value());
+    EXPECT_EQ(client::ClientErrorCode::Conflict, afterSwitch.persistenceError->code);
+
+    const client::EditorResult cleared = editorClient.clearEditorSelection();
+    ASSERT_TRUE(cleared.hasError());
+    EXPECT_EQ(client::ClientErrorCode::Conflict, cleared.error().code);
+    const client::EditorSnapshot afterClear = editorClient.editorSnapshot();
+    EXPECT_TRUE(afterClear.hasSelection);
+    EXPECT_EQ(afterSwitch.photoId, afterClear.photoId);
+    EXPECT_EQ(afterSwitch.params, afterClear.params);
+    EXPECT_EQ(afterSwitch.developRevision, afterClear.developRevision);
+    EXPECT_EQ(afterSwitch.persistedRevision, afterClear.persistedRevision);
+    EXPECT_EQ(afterSwitch.canUndo, afterClear.canUndo);
+    EXPECT_TRUE(afterClear.dirty);
+    EXPECT_EQ(client::EditorPersistenceState::Failed, afterClear.persistenceState);
+    ASSERT_TRUE(afterClear.persistenceError.has_value());
+    EXPECT_EQ(client::ClientErrorCode::Conflict, afterClear.persistenceError->code);
+
+    const CatalogPhotoStateResult firstPersisted = catalog.orchestrator().resolvePhoto(selected.value().photo.photoId);
+    ASSERT_TRUE(firstPersisted.hasValue());
+    EXPECT_EQ(external, firstPersisted.value().developParams);
+    EXPECT_EQ(1U, firstPersisted.value().persistedRevision);
+    const CatalogPhotoStateResult secondPersisted = catalog.orchestrator().resolvePhoto(secondPhoto.value());
+    ASSERT_TRUE(secondPersisted.hasValue());
+    EXPECT_EQ(types::DevelopParams{}, secondPersisted.value().developParams);
+    EXPECT_EQ(0U, secondPersisted.value().persistedRevision);
+}
+
 TEST(EditorOrchestratorTest, CancelsAcceptedPreviewThroughQtFreePresentationContract)
 {
     (void)test::application();
@@ -1068,7 +1315,7 @@ TEST(EditorOrchestratorTest, ComparesDefaultDevelopWithoutChangingCurrentEditOrP
     ASSERT_EQ(1U, comparisonFrames.size());
     EXPECT_EQ(started.value().activeRequestId->value, comparisonFrames.front().requestId);
     EXPECT_EQ(1, comparisonFrames.front().photo.developRevision);
-    EXPECT_EQ(PreviewTier::Thumbnail, comparisonFrames.front().tier);
+    EXPECT_EQ(PreviewTier::Standard, comparisonFrames.front().tier);
     const std::vector<PreviewRequest> initialRequests = recorder->requests();
     ASSERT_EQ(1U, initialRequests.size());
     EXPECT_EQ(types::DevelopParams{}, initialRequests.front().params);
@@ -1328,6 +1575,254 @@ TEST(EditorOrchestratorTest, ReportsComparisonFailureWithoutFailingNormalPreview
     ASSERT_TRUE(waitForCatalogUpdate(currentFrames, 1));
     EXPECT_EQ(0, currentFailures);
     EXPECT_EQ(params, editor.state().params);
+}
+
+TEST(EditorOrchestratorTest, ProducesFullFrameCropEditingSourceWithoutMutatingCurrentRecipe)
+{
+    (void)test::application();
+    EditorTestCatalog catalog;
+    ASSERT_TRUE(catalog.isValid());
+    auto pipeline = std::make_unique<RecordingPreviewPipeline>();
+    RecordingPreviewPipeline* const recorder = pipeline.get();
+    PreviewOrchestrator previewOrchestrator(std::move(pipeline));
+    EditorOrchestrator editor(previewOrchestrator, catalog.orchestrator());
+    const std::optional<catalog::CatalogEntry> entry =
+        catalog.createEntry(QStringLiteral("crop-editing.bmp"), types::SupportedFileKind::RasterImage);
+    ASSERT_TRUE(entry.has_value());
+    int sourceUpdates = 0;
+    QObject::connect(&catalog.orchestrator(),
+                     &CatalogOrchestrator::sourceBindingUpdated,
+                     &catalog.orchestrator(),
+                     [&sourceUpdates](const CatalogSourceUpdate&) { ++sourceUpdates; });
+    ASSERT_TRUE(editor.activatePhoto(*entry, QSize{}).hasValue());
+    ASSERT_TRUE(waitForCatalogUpdate(sourceUpdates, 1));
+
+    types::DevelopParams params;
+    params.exposureEv = 0.75F;
+    params.crop = {0.1, 0.2, 0.8, 0.9};
+    ASSERT_TRUE(editor.updateDevelopParams(params, QSize{}));
+    ASSERT_TRUE(editor.setPreviewViewport({{640, 480}}).hasValue());
+    std::vector<PreviewResult> cropEditingFrames;
+    int cropEditingCompleted = 0;
+    QObject::connect(&editor, &EditorOrchestrator::previewCropEditingUpdated, [&](const PreviewResult& result) {
+        cropEditingFrames.push_back(result);
+    });
+    QObject::connect(
+        &editor, &EditorOrchestrator::previewCropEditingCompleted, [&](types::RequestId) { ++cropEditingCompleted; });
+
+    client::IPreviewCropEditingClient& cropEditingClient = editor;
+    const client::PreviewCropEditingResult started = cropEditingClient.setPreviewCropEditing({true});
+    ASSERT_TRUE(started.hasValue());
+    ASSERT_TRUE(started.value().activeRequestId.has_value());
+    EXPECT_TRUE(cropEditingClient.setPreviewCropEditing({true}).hasValue());
+    ASSERT_TRUE(waitForCatalogUpdate(cropEditingCompleted, 1));
+    ASSERT_EQ(1U, cropEditingFrames.size());
+    EXPECT_EQ(started.value().activeRequestId->value, cropEditingFrames.front().requestId);
+
+    const std::vector<PreviewRequest> requests = recorder->requests();
+    ASSERT_FALSE(requests.empty());
+    const PreviewRequest& cropEditingRequest = requests.front();
+    types::DevelopParams expectedParams = params;
+    expectedParams.crop = {};
+    EXPECT_EQ(expectedParams, cropEditingRequest.params);
+    EXPECT_EQ(PreviewProgression::FinalOnly, cropEditingRequest.progression);
+    EXPECT_EQ(PreviewRenderMode::Final, cropEditingRequest.renderMode);
+    EXPECT_EQ(params, editor.state().params);
+    EXPECT_TRUE(editor.previewCropEditingState().enabled);
+    EXPECT_FALSE(editor.previewCropEditingState().activeRequestId.has_value());
+}
+
+TEST(EditorOrchestratorTest, CancelsCropEditingSourceWhenDevelopRevisionChangesAndDropsLateFrame)
+{
+    (void)test::application();
+    EditorTestCatalog catalog;
+    ASSERT_TRUE(catalog.isValid());
+    auto pipeline = std::make_unique<BlockingEditorPreviewPipeline>();
+    BlockingEditorPreviewPipeline* const blocker = pipeline.get();
+    PreviewOrchestrator previewOrchestrator(std::move(pipeline));
+    EditorOrchestrator editor(previewOrchestrator, catalog.orchestrator());
+    const std::optional<catalog::CatalogEntry> entry =
+        catalog.createEntry(QStringLiteral("crop-editing-cancel.bmp"), types::SupportedFileKind::RasterImage);
+    ASSERT_TRUE(entry.has_value());
+    int sourceUpdates = 0;
+    QObject::connect(&catalog.orchestrator(),
+                     &CatalogOrchestrator::sourceBindingUpdated,
+                     &catalog.orchestrator(),
+                     [&sourceUpdates](const CatalogSourceUpdate&) { ++sourceUpdates; });
+    ASSERT_TRUE(editor.activatePhoto(*entry, QSize{}).hasValue());
+    ASSERT_TRUE(waitForCatalogUpdate(sourceUpdates, 1));
+    ASSERT_TRUE(editor.setPreviewViewport({{640, 480}}).hasValue());
+
+    std::vector<types::RequestId> cancelled;
+    int cropEditingFrames = 0;
+    int cropEditingCompleted = 0;
+    QObject::connect(&editor, &EditorOrchestrator::previewCropEditingCancelled, [&](types::RequestId requestId) {
+        cancelled.push_back(requestId);
+    });
+    QObject::connect(
+        &editor, &EditorOrchestrator::previewCropEditingUpdated, [&](const PreviewResult&) { ++cropEditingFrames; });
+    QObject::connect(
+        &editor, &EditorOrchestrator::previewCropEditingCompleted, [&](types::RequestId) { ++cropEditingCompleted; });
+
+    const client::PreviewCropEditingResult started = editor.setPreviewCropEditing({true});
+    const bool renderStarted = blocker->firstRenderStarted.tryAcquire(1, 2000);
+    types::DevelopParams updatedParams;
+    updatedParams.exposureEv = 0.5F;
+    const bool edited = editor.updateDevelopParams(updatedParams, QSize{640, 480});
+    blocker->allowFirstRenderToFinish.release();
+    ASSERT_TRUE(renderStarted);
+    ASSERT_TRUE(started.hasValue());
+    ASSERT_TRUE(started.value().activeRequestId.has_value());
+    ASSERT_TRUE(edited);
+    ASSERT_EQ(1U, cancelled.size());
+    EXPECT_EQ(started.value().activeRequestId->value, cancelled.front());
+    ASSERT_TRUE(blocker->renderReturned.tryAcquire(1, 2000));
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 100);
+    EXPECT_EQ(0, cropEditingFrames);
+    EXPECT_EQ(0, cropEditingCompleted);
+    EXPECT_FALSE(editor.previewCropEditingState().enabled);
+}
+
+TEST(EditorOrchestratorTest, RefreshesCompletedCropEditingSourceOnViewportChange)
+{
+    (void)test::application();
+    EditorTestCatalog catalog;
+    ASSERT_TRUE(catalog.isValid());
+    PreviewOrchestrator previewOrchestrator(std::make_unique<RecordingPreviewPipeline>());
+    EditorOrchestrator editor(previewOrchestrator, catalog.orchestrator());
+    const std::optional<catalog::CatalogEntry> entry =
+        catalog.createEntry(QStringLiteral("crop-editing-resize.bmp"), types::SupportedFileKind::RasterImage);
+    ASSERT_TRUE(entry.has_value());
+    int sourceUpdates = 0;
+    QObject::connect(&catalog.orchestrator(),
+                     &CatalogOrchestrator::sourceBindingUpdated,
+                     &catalog.orchestrator(),
+                     [&sourceUpdates](const CatalogSourceUpdate&) { ++sourceUpdates; });
+    ASSERT_TRUE(editor.activatePhoto(*entry, QSize{}).hasValue());
+    ASSERT_TRUE(waitForCatalogUpdate(sourceUpdates, 1));
+    ASSERT_TRUE(editor.setPreviewViewport({{640, 480}}).hasValue());
+    int completed = 0;
+    QObject::connect(&editor, &EditorOrchestrator::previewCropEditingCompleted, [&](types::RequestId) { ++completed; });
+
+    ASSERT_TRUE(editor.setPreviewCropEditing({true}).hasValue());
+    ASSERT_TRUE(waitForCatalogUpdate(completed, 1));
+    EXPECT_TRUE(editor.previewCropEditingState().enabled);
+    EXPECT_FALSE(editor.previewCropEditingState().activeRequestId.has_value());
+
+    ASSERT_TRUE(editor.setPreviewViewport({{800, 600}}).hasValue());
+    EXPECT_TRUE(editor.previewCropEditingState().enabled);
+    EXPECT_FALSE(editor.previewEditableSourceState().enabled);
+    ASSERT_TRUE(waitForCatalogUpdate(completed, 2));
+    EXPECT_TRUE(editor.previewCropEditingState().enabled);
+    EXPECT_FALSE(editor.previewCropEditingState().activeRequestId.has_value());
+}
+
+TEST(EditorOrchestratorTest, CoalescesCropViewportRefreshAndDropsCancelledFrame)
+{
+    (void)test::application();
+    EditorTestCatalog catalog;
+    ASSERT_TRUE(catalog.isValid());
+    auto pipeline = std::make_unique<BlockingEditorPreviewPipeline>();
+    auto* blocker = pipeline.get();
+    PreviewOrchestrator preview(std::move(pipeline));
+    EditorOrchestrator editor(preview, catalog.orchestrator());
+    const auto entry =
+        catalog.createEntry(QStringLiteral("crop-resize-pending.bmp"), types::SupportedFileKind::RasterImage);
+    ASSERT_TRUE(entry);
+    int sourceUpdates = 0;
+    QObject::connect(&catalog.orchestrator(),
+                     &CatalogOrchestrator::sourceBindingUpdated,
+                     &catalog.orchestrator(),
+                     [&](const auto&) { ++sourceUpdates; });
+    ASSERT_TRUE(editor.activatePhoto(*entry, QSize{}).hasValue());
+    ASSERT_TRUE(waitForCatalogUpdate(sourceUpdates, 1));
+    ASSERT_TRUE(editor.setPreviewViewport({{640, 480}}).hasValue());
+    std::vector<types::RequestId> cancelled;
+    std::vector<types::RequestId> frames;
+    int completed = 0;
+    QObject::connect(&editor, &EditorOrchestrator::previewCropEditingCancelled, [&](auto requestId) {
+        cancelled.push_back(requestId);
+    });
+    QObject::connect(&editor, &EditorOrchestrator::previewCropEditingUpdated, [&](const auto& frame) {
+        frames.push_back(frame.requestId);
+    });
+    QObject::connect(&editor, &EditorOrchestrator::previewCropEditingCompleted, [&](auto) { ++completed; });
+    const auto started = editor.setPreviewCropEditing({true});
+    const bool blocked = blocker->firstRenderStarted.tryAcquire(1, 2000);
+    const auto resized = editor.setPreviewViewport({{800, 600}});
+    const auto returned = editor.setPreviewViewport({{640, 480}});
+    const bool cropEnabled = editor.previewCropEditingState().enabled;
+    blocker->allowFirstRenderToFinish.release();
+    ASSERT_TRUE(blocked);
+    ASSERT_TRUE(started.hasValue());
+    ASSERT_TRUE(started.value().activeRequestId);
+    ASSERT_TRUE(resized.hasValue());
+    ASSERT_TRUE(returned.hasValue());
+    EXPECT_TRUE(cropEnabled);
+    ASSERT_EQ(cancelled.size(), 1U);
+    EXPECT_EQ(cancelled.front(), started.value().activeRequestId->value);
+    ASSERT_TRUE(waitForCatalogUpdate(completed, 1));
+    ASSERT_EQ(frames.size(), 1U);
+    EXPECT_NE(frames.front(), started.value().activeRequestId->value);
+    EXPECT_EQ(completed, 1);
+    EXPECT_TRUE(editor.previewCropEditingState().enabled);
+    EXPECT_FALSE(editor.previewEditableSourceState().enabled);
+}
+
+TEST(EditorOrchestratorTest, BindsSourceDetailToCurrentFinalIdentityAndInvalidatesOnEdit)
+{
+    (void)test::application();
+    EditorTestCatalog catalog;
+    ASSERT_TRUE(catalog.isValid());
+    auto pipeline = std::make_unique<DetailPreviewPipeline>();
+    DetailPreviewPipeline* const recorder = pipeline.get();
+    PreviewOrchestrator previewOrchestrator(std::move(pipeline));
+    EditorOrchestrator editor(previewOrchestrator, catalog.orchestrator());
+    const std::optional<catalog::CatalogEntry> entry =
+        catalog.createEntry(QStringLiteral("source-detail.bmp"), types::SupportedFileKind::RasterImage);
+    ASSERT_TRUE(entry.has_value());
+    int sourceUpdates = 0;
+    QObject::connect(&catalog.orchestrator(),
+                     &CatalogOrchestrator::sourceBindingUpdated,
+                     &catalog.orchestrator(),
+                     [&sourceUpdates](const CatalogSourceUpdate&) { ++sourceUpdates; });
+    ASSERT_TRUE(editor.activatePhoto(*entry, QSize{}).hasValue());
+    ASSERT_TRUE(waitForCatalogUpdate(sourceUpdates, 1));
+
+    std::optional<types::RequestId> finalRequestId;
+    int finalCompleted = 0;
+    int detailCompleted = 0;
+    QObject::connect(&editor, &EditorOrchestrator::previewUpdated, [&](const PreviewResult& result) {
+        finalRequestId = result.requestId;
+    });
+    QObject::connect(&editor, &EditorOrchestrator::previewCompleted, [&](types::RequestId) { ++finalCompleted; });
+    QObject::connect(
+        &editor, &EditorOrchestrator::previewDetailCompleted, [&](types::RequestId) { ++detailCompleted; });
+    ASSERT_TRUE(editor.setPreviewViewport({{640, 480}}).hasValue());
+    ASSERT_TRUE(waitForCatalogUpdate(finalCompleted, 1));
+    ASSERT_TRUE(finalRequestId.has_value());
+
+    const client::PreviewDetailResult stale =
+        editor.setPreviewDetail({true, client::PreviewRequestId{*finalRequestId + 1U}, {10, 20, 200, 150}});
+    ASSERT_TRUE(stale.hasError());
+    EXPECT_EQ(client::ClientErrorCode::Conflict, stale.error().code);
+
+    const client::PreviewDetailResult started =
+        editor.setPreviewDetail({true, client::PreviewRequestId{*finalRequestId}, {10, 20, 200, 150}});
+    ASSERT_TRUE(started.hasValue());
+    ASSERT_TRUE(started.value().activeRequestId.has_value());
+    ASSERT_TRUE(waitForCatalogUpdate(detailCompleted, 1));
+    const std::vector<PreviewRequest> requests = recorder->requests();
+    ASSERT_GE(requests.size(), 2U);
+    ASSERT_TRUE(requests.back().detailRegion.has_value());
+    EXPECT_EQ(PreviewDetailRegion({10, 20, 200, 150}), *requests.back().detailRegion);
+    EXPECT_TRUE(editor.previewDetailState().enabled);
+    EXPECT_FALSE(editor.previewDetailState().activeRequestId.has_value());
+
+    types::DevelopParams updated;
+    updated.exposureEv = 0.5F;
+    ASSERT_TRUE(editor.updateDevelopParams(updated, QSize{640, 480}));
+    EXPECT_FALSE(editor.previewDetailState().enabled);
 }
 
 }  // namespace

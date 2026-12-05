@@ -113,6 +113,52 @@ TEST(RenderPayloadCodecTest, RoundTripsHslExtensionAndRejectsTruncationOrDowngra
     EXPECT_EQ(invalidResult.error().code, PayloadErrorCode::InvalidDevelopParams);
 }
 
+TEST(RenderPayloadCodecTest, RoundTripsCropExtensionWithHslAndRejectsInvalidEdges)
+{
+    auto payload = makeRequestPayload();
+    payload.developParams.hsl.channels[2] = {0.25F, -0.5F, 0.75F};
+    payload.developParams.crop = {0.125, 0.25, 0.875, 0.75};
+    const auto encoded = encodeRenderRequestPayload(payload);
+    ASSERT_TRUE(encoded.hasValue());
+    EXPECT_EQ(encoded.value().first(4), QByteArray::fromHex("00010002"));
+    const auto decoded = decodeRenderRequestPayload(encoded.value());
+    ASSERT_TRUE(decoded.hasValue());
+    EXPECT_EQ(decoded.value().developParams, payload.developParams);
+
+    auto downgraded = encoded.value();
+    downgraded[3] = 1;
+    const auto downgradedResult = decodeRenderRequestPayload(downgraded);
+    ASSERT_TRUE(downgradedResult.hasError());
+    EXPECT_EQ(downgradedResult.error().code, PayloadErrorCode::TrailingBytes);
+
+    auto invalid = encoded.value();
+    invalid.replace(invalid.size() - 8, 8, QByteArray::fromHex("7ff8000000000000"));
+    const auto invalidResult = decodeRenderRequestPayload(invalid);
+    ASSERT_TRUE(invalidResult.hasError());
+    EXPECT_EQ(invalidResult.error().code, PayloadErrorCode::InvalidDevelopParams);
+}
+
+TEST(RenderPayloadCodecTest, RoundTripsRightAngleRotationExtensionAndRejectsInvalidEnum)
+{
+    auto payload = makeRequestPayload();
+    payload.developParams.hsl.channels[1] = {0.1F, 0.2F, 0.3F};
+    payload.developParams.crop = {0.125, 0.25, 0.875, 0.75};
+    payload.developParams.rightAngleRotation = core::types::RightAngleRotation::Clockwise90;
+
+    const auto encoded = encodeRenderRequestPayload(payload);
+    ASSERT_TRUE(encoded.hasValue());
+    EXPECT_EQ(encoded.value().first(4), QByteArray::fromHex("00010003"));
+    const auto decoded = decodeRenderRequestPayload(encoded.value());
+    ASSERT_TRUE(decoded.hasValue());
+    EXPECT_EQ(decoded.value().developParams, payload.developParams);
+
+    auto invalid = encoded.value();
+    invalid[invalid.size() - 1] = static_cast<char>(0x7F);
+    const auto invalidResult = decodeRenderRequestPayload(invalid);
+    ASSERT_TRUE(invalidResult.hasError());
+    EXPECT_EQ(invalidResult.error().code, PayloadErrorCode::InvalidEnumValue);
+}
+
 TEST(RenderPayloadCodecTest, WritesStablePayloadVersionPrefix)
 {
     const EncodePayloadResult encoded = encodeRenderRequestPayload(makeRequestPayload());

@@ -41,6 +41,30 @@ TEST(QtCatalogStartupSettingsAdapterTest, DefaultsToReopenLastActiveAndPersistsM
     storage.endGroup();
 }
 
+TEST(QtCatalogStartupSettingsAdapterTest, ExplicitManagedPathIsOwnedAndDoesNotAddPersistentKeys)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    QSettings storage(QDir(directory.path()).filePath(QStringLiteral("profile.ini")), QSettings::IniFormat);
+    QString path = QDir(directory.path()).filePath(QStringLiteral("owned.flexraw-catalog"));
+    const QString expected = path;
+    QtCatalogStartupSettingsAdapter adapter(storage, path);
+    path = QStringLiteral("different-profile.flexraw-catalog");
+    const auto initial = adapter.catalogStartupSettings();
+    ASSERT_TRUE(initial.hasValue());
+    EXPECT_EQ(expected.toStdString(), initial.value().managedCatalogPath);
+    EXPECT_TRUE(storage.allKeys().isEmpty());
+    const auto saved = adapter.saveCatalogStartupBehavior(core::client::CatalogStartupBehavior::OpenManagedCatalog);
+    ASSERT_TRUE(saved.hasValue());
+    EXPECT_EQ(expected.toStdString(), saved.value().managedCatalogPath);
+    EXPECT_EQ(QStringList{QStringLiteral("catalog/startupBehavior")}, storage.allKeys());
+    QtCatalogStartupSettingsAdapter osDefault(storage);
+    const auto fallback = osDefault.catalogStartupSettings();
+    ASSERT_TRUE(fallback.hasValue());
+    EXPECT_FALSE(fallback.value().managedCatalogPath.empty());
+    EXPECT_NE(saved.value().managedCatalogPath, fallback.value().managedCatalogPath);
+}
+
 TEST(QtCatalogStartupSettingsAdapterTest, InvalidStoredBehaviorFallsBackToExistingStartupPolicy)
 {
     QTemporaryDir directory;

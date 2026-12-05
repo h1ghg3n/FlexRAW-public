@@ -21,6 +21,7 @@ class ISystemMemoryProbe;
 
 namespace flexraw::core::orchestration
 {
+class ComputePermitPool;
 
 struct ExportLocalAdmissionObservation
 {
@@ -87,6 +88,16 @@ public:
     // 입력: 없음
     // 출력: item terminal/dispatch/rejection 누적 counter
     [[nodiscard]] ExportSchedulingMetrics schedulingMetrics() const;
+
+    // 목적: Runtime이 구성된 Local 상한과 순간 admission 가능 수를 구분
+    // 입력: 없음
+    // 출력: 생성 시 고정한 전체 Local in-flight 상한
+    [[nodiscard]] int configuredLocalSlotLimit() const noexcept;
+
+    // 목적: Local pipeline이 실제로 빌리는 CPU budget identity 확인
+    // 입력: 없음
+    // 출력: 미연결이면 nullptr; Runtime이 실제 적용 scope 검증에 사용
+    [[nodiscard]] const ComputePermitPool* localComputePermitPool() const noexcept;
 
 signals:
     // 목적: validation을 통과하고 owner state에 등록된 Export request identity 전달

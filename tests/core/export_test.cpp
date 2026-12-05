@@ -12,6 +12,7 @@
 #include <QColor>
 #include <QColorSpace>
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -325,6 +326,77 @@ TEST_F(RasterExportTest, StoresPngWithoutPixelLoss)
     ASSERT_EQ(sourceImage.sizeInBytes(), normalizedImage.sizeInBytes());
     EXPECT_EQ(0, std::memcmp(sourceImage.constBits(), normalizedImage.constBits(), sourceImage.sizeInBytes()));
     EXPECT_TRUE(storedImage.colorSpace().isValid());
+}
+
+TEST_F(RasterExportTest, PngAdapterAndPublicationPreserveCombinedOutputOptions)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    QImage sourceImage(QSize(48, 32), QImage::Format_RGBA8888);
+    sourceImage.setColorSpace(QColorSpace(QColorSpace::SRgb));
+    for (int row = 0; row < sourceImage.height(); ++row)
+    {
+        for (int column = 0; column < sourceImage.width(); ++column)
+        {
+            sourceImage.setPixelColor(column, row, QColor(column * 5, row * 7, (column + row) * 3));
+        }
+    }
+
+    for (const auto& [outputSpace, expectedSpace] :
+         {std::pair{RasterOutputColorSpace::Srgb, QColorSpace::SRgb},
+          std::pair{RasterOutputColorSpace::AdobeRgb, QColorSpace::AdobeRgb},
+          std::pair{RasterOutputColorSpace::DisplayP3, QColorSpace::DisplayP3}})
+    {
+        for (const int compression : {0, 9})
+        {
+            for (const int maximumDimension : {0, 24})
+            {
+                SCOPED_TRACE(::testing::Message()
+                             << static_cast<int>(outputSpace) << '/' << compression << '/' << maximumDimension);
+                RasterExportOptions options;
+                options.format = RasterExportFormat::Png;
+                options.outputColorSpace = outputSpace;
+                options.pngCompression = compression;
+                options.maximumDimension = maximumDimension;
+                options.includeMetadata = false;
+                QByteArray encodedBytes;
+                QBuffer outputDevice(&encodedBytes);
+                ASSERT_TRUE(outputDevice.open(QIODevice::WriteOnly));
+                const auto encoded = qt_adapter::encodeRasterImage(sourceImage, outputDevice, options);
+                ASSERT_TRUE(encoded.hasValue());
+                const QImage adapterImage = QImage::fromData(encodedBytes, "PNG");
+                ASSERT_FALSE(adapterImage.isNull());
+
+                const QString outputPath = QDir(directory.path()).filePath(QStringLiteral("combined.png"));
+                const auto published = writeRasterImage(sourceImage, outputPath, options);
+                ASSERT_TRUE(published.hasValue());
+                const QImage publishedImage(outputPath);
+                ASSERT_FALSE(publishedImage.isNull());
+                const QSize expectedSize = maximumDimension == 0 ? sourceImage.size() : QSize(24, 16);
+                ASSERT_EQ(expectedSize, adapterImage.size());
+                ASSERT_EQ(expectedSize, publishedImage.size());
+                EXPECT_EQ(QColorSpace(expectedSpace), adapterImage.colorSpace());
+                EXPECT_EQ(adapterImage.colorSpace(), publishedImage.colorSpace());
+                const QImage adapterPixels = adapterImage.convertToFormat(QImage::Format_RGBA8888);
+                const QImage publishedPixels = publishedImage.convertToFormat(QImage::Format_RGBA8888);
+                ASSERT_EQ(adapterPixels.size(), publishedPixels.size());
+                for (int row = 0; row < adapterPixels.height(); ++row)
+                {
+                    EXPECT_EQ(0,
+                              std::memcmp(adapterPixels.constScanLine(row),
+                                          publishedPixels.constScanLine(row),
+                                          static_cast<std::size_t>(adapterPixels.width()) * 4U));
+                    if (outputSpace == RasterOutputColorSpace::Srgb && maximumDimension == 0)
+                    {
+                        EXPECT_EQ(0,
+                                  std::memcmp(sourceImage.constScanLine(row),
+                                              adapterPixels.constScanLine(row),
+                                              static_cast<std::size_t>(sourceImage.width()) * 4U));
+                    }
+                }
+            }
+        }
+    }
 }
 
 TEST_F(RasterExportTest, WritesDecodableJpeg)
@@ -799,6 +871,34 @@ TEST_F(RasterExportTest, ReportsWriteFailureWithoutPartialOutput)
     EXPECT_EQ(types::ErrorCode::PermissionDenied, result.error().code);
     EXPECT_FALSE(QFileInfo::exists(outputPath));
     EXPECT_TRUE(QDir(directory.path()).entryList(QDir::Files | QDir::Hidden).isEmpty());
+}
+
+TEST(RasterExport, BoundSourceFailureBeforePublicationPreservesExistingOutputAndRemovesTemporaryFile)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto sourcePath = directory.filePath(QStringLiteral("source.png"));
+    const auto outputPath = directory.filePath(QStringLiteral("output.png"));
+    QImage image(8, 6, QImage::Format_RGB888);
+    image.fill(Qt::green);
+    ASSERT_TRUE(image.save(sourcePath, "PNG"));
+    QFile destination(outputPath);
+    ASSERT_TRUE(destination.open(QIODevice::WriteOnly));
+    ASSERT_EQ(destination.write("previous-result"), 15);
+    destination.close();
+    const QFileInfo info(sourcePath);
+    const types::SourceReadBinding changed{
+        sourcePath, {info.size(), info.lastModified().toMSecsSinceEpoch() + 1, QByteArray(32, 'h')}};
+    RasterExportOptions options;
+    options.format = RasterExportFormat::Png;
+    options.includeMetadata = false;
+    const auto result = writeRasterImage(image, outputPath, options, sourcePath, nullptr, &changed);
+    ASSERT_TRUE(result.hasError());
+    EXPECT_EQ(result.error().code, types::ErrorCode::Conflict);
+    ASSERT_TRUE(destination.open(QIODevice::ReadOnly));
+    EXPECT_EQ(destination.readAll(), QByteArray("previous-result"));
+    EXPECT_TRUE(
+        QDir(directory.path()).entryList({QStringLiteral(".flexraw-export-*")}, QDir::Files | QDir::Hidden).isEmpty());
 }
 
 }  // namespace

@@ -14,13 +14,17 @@ target_sources(flexraw_ui_tests PRIVATE
     develop_panel_test.cpp
     develop_preview_controller_test.cpp
     display_frame_qt_adapter_test.cpp
+    edge_drawer_workspace_test.cpp
     editor_settings_test.cpp
     export_defaults_page_test.cpp
     export_command_service_test.cpp
     export_dialog_test.cpp
     export_source_projection_test.cpp
     general_settings_test.cpp
+    performance_settings_test.cpp
     hsl_mixer_widget_test.cpp
+    local_mask_overlay_test.cpp
+    local_mask_controller_test.cpp
     qt_export_settings_adapter_test.cpp
     qt_export_client_adapter_test.cpp
     qt_folder_import_event_adapter_test.cpp
@@ -33,8 +37,11 @@ target_sources(flexraw_ui_tests PRIVATE
     mainwindow_catalog_inclusion_test.cpp
     mainwindow_catalog_session_test.cpp
     mainwindow_catalog_pagination_test.cpp
+    mainwindow_persistence_test.cpp
+    mainwindow_local_mask_test.cpp
     mainwindow_folder_operation_test.cpp
     mainwindow_preview_presentation_test.cpp
+    preset_panel_test.cpp
     preview_widget_test.cpp
     qt_activity_adapter_test.cpp
     raw_diagnostic_service_test.cpp
@@ -53,12 +60,17 @@ endif()
 
 target_link_libraries(flexraw_ui_tests PRIVATE
     flexraw_test_support
-    flexraw_ui_cli
+    flexraw_ui_console
     flexraw_ui_export
     flexraw_ui_mainwindow
     flexraw_worker_export_adapter
     GTest::gtest
     Qt6::Widgets
+)
+
+target_compile_definitions(flexraw_ui_tests PRIVATE
+    FLEXRAW_UI_TEST_QT_PLUGIN_PATH="${FLEXRAW_QT_PLUGIN_PATH}"
+    FLEXRAW_UI_TEST_TEMP_PATH="${CMAKE_CURRENT_BINARY_DIR}/temp"
 )
 
 include(GoogleTest)

@@ -7,6 +7,7 @@
 #include <vector>
 
 #include <QColor>
+#include <QColorSpace>
 #include <QImage>
 #include <QSize>
 
@@ -14,6 +15,7 @@
 
 #include "develop.h"
 #include "develop_processing.h"
+#include "develop_qt_adapter.h"
 
 namespace flexraw::core::develop
 {
@@ -1546,6 +1548,30 @@ TEST(Develop, RejectsInvalidPointCurve)
 
     ASSERT_TRUE(result.hasError());
     EXPECT_EQ(types::ErrorCode::InvalidArgument, result.error().code);
+}
+
+TEST(DevelopTest, SampledQtBridgeValidatesZeroFieldBeforePreservingOriginalImageSemantics)
+{
+    QImage source(3, 2, QImage::Format_ARGB32);
+    source.fill(QColor(71, 113, 167, 93));
+    source.setColorSpace(QColorSpace::SRgb);
+    const QImage original = source;
+    const std::array<LocalExposureAdjustment, 1> zero{
+        LocalExposureAdjustment{types::LinearGradientMask{{-1.0, 0.5}, {0.0, 0.5}, false}, 0.0F}};
+    LocalExposureGridFieldView field{zero, {9, 6}, {{0, 0, 9, 6}, {3, 2}, {0, 0, 3, 2}}};
+    const auto result = qt_adapter::apply(source, {}, field, 1);
+    ASSERT_TRUE(result.hasValue());
+    EXPECT_EQ(result.value(), original);
+    EXPECT_EQ(result.value().format(), original.format());
+    EXPECT_EQ(result.value().colorSpace(), original.colorSpace());
+    field.grid.outputInInput.width = 2;
+    EXPECT_TRUE(qt_adapter::apply(source, {}, field, 1).hasError());
+    field.grid.outputInInput.width = 3;
+    const std::array<LocalExposureAdjustment, 1> invalid{
+        LocalExposureAdjustment{types::LinearGradientMask{{0.5, 0.5}, {0.5, 0.5}, false}, 0.0F}};
+    field.adjustments = invalid;
+    EXPECT_TRUE(qt_adapter::apply(source, {}, field, 1).hasError());
+    EXPECT_EQ(source, original);
 }
 
 }  // namespace

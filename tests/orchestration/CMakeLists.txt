@@ -13,9 +13,15 @@ target_sources(flexraw_orchestration_tests PRIVATE
     compute_permit_pool_test.cpp
     editor_client_projection_test.cpp
     editor_orchestrator_test.cpp
+    editor_local_mask_test.cpp
+    local_mask_preview_test.cpp
+    local_mask_raster_source_test.cpp
+    raster_consistency_test.cpp
+    local_mask_export_test.cpp
     export_orchestrator_test.cpp
     export_placement_test.cpp
     preview_orchestrator_test.cpp
+    preset_orchestrator_test.cpp
     qt_source_resolution_event_source_test.cpp
     test_application.h
     worker_health_orchestrator_test.cpp
@@ -23,6 +29,8 @@ target_sources(flexraw_orchestration_tests PRIVATE
 
 target_link_libraries(flexraw_orchestration_tests PRIVATE
     flexraw_core_orchestration
+    flexraw_core_geometry_processing
+    flexraw_core_preview
     flexraw_platform_api
     flexraw_test_support
     GTest::gtest

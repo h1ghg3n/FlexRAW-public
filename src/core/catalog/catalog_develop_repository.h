@@ -7,6 +7,7 @@
 
 #include "catalog_database.h"
 #include "develop_params.h"
+#include "develop_recipe.h"
 #include "operation_types.h"
 #include "photo_identity.h"
 
@@ -26,6 +27,15 @@ struct CatalogDevelopState
     types::DevelopRevision revision{0};
 };
 
+struct CatalogDevelopRecipeState
+{
+    types::DevelopRecipe recipe;
+    types::DevelopRevision revision{0};
+};
+
+using CatalogDevelopRecipeStateResult = types::Result<std::optional<CatalogDevelopRecipeState>, types::CoreError>;
+using CatalogDevelopRecipeSaveResult = types::Result<CatalogDevelopRecipeState, types::CoreError>;
+
 using CatalogDevelopParamsResult = types::Result<std::optional<types::DevelopParams>, types::CoreError>;
 using CatalogDevelopStateResult = types::Result<std::optional<CatalogDevelopState>, types::CoreError>;
 using CatalogDevelopSaveResult = types::Result<CatalogDevelopState, types::CoreError>;
@@ -40,6 +50,25 @@ public:
     // 입력: database: develop state table을 보유한 열린 CatalogDatabase
     // 출력: 초기화된 CatalogDevelopRepository 객체
     explicit CatalogDevelopRepository(CatalogDatabase& database);
+
+    // 목적: global/local 전체 recipe와 동일 row의 persisted revision 조회
+    // 입력: photoId: catalog-local identity
+    // 출력: 전체 recipe 또는 미저장 상태, malformed/unsupported/database 오류
+    [[nodiscard]] CatalogDevelopRecipeStateResult loadRecipeState(types::PhotoId photoId) const;
+
+    // 목적: 전체 recipe를 같은 optimistic CAS 한 문장으로 저장
+    // 입력: photoId: 대상, recipe: validated global/local 값, expectedRevision: load baseline
+    // 출력: 두 JSON과 revision이 함께 저장된 state 또는 conflict/validation/database 오류
+    [[nodiscard]] CatalogDevelopRecipeSaveResult saveRecipeState(types::PhotoId photoId,
+                                                                 const types::DevelopRecipe& recipe,
+                                                                 types::DevelopRevision expectedRevision);
+
+    // 목적: global parameter만 명시적으로 바꾸고 현재 local document 보존
+    // 입력: photoId/params: global patch, expectedRevision: 전체 recipe의 baseline
+    // 출력: local 변경을 잃지 않는 CAS 저장 결과
+    [[nodiscard]] CatalogDevelopRecipeSaveResult patchGlobalParams(types::PhotoId photoId,
+                                                                   const types::DevelopParams& params,
+                                                                   types::DevelopRevision expectedRevision);
 
     // 목적: 안정적 photo identity의 저장된 현재 develop parameter를 조회
     // 입력: photoId: 조회할 catalog-local PhotoId

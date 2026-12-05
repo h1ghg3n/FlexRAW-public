@@ -32,9 +32,11 @@ foreach(FLEXRAW_BENCHMARK_TEST_TARGET
         flexraw_orchestration_tests
         flexraw_platform_tests
         flexraw_portable_contract_tests
+        flexraw_portable_processing_tests
         flexraw_ui_tests
         flexraw_app_tests
         flexraw_worker_tests
+        flexraw_memory_exception_tests
         flexraw_worker_network_tests)
     if(TARGET ${FLEXRAW_BENCHMARK_TEST_TARGET})
         list(APPEND FLEXRAW_BENCHMARK_VALIDATION_TARGETS ${FLEXRAW_BENCHMARK_TEST_TARGET})

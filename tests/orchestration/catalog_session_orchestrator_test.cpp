@@ -111,12 +111,16 @@ public:
     // 출력: dirty가 해제된 snapshot
     [[nodiscard]] client::EditorResult saveDevelopState() override
     {
+        ++saveCount;
         snapshot.dirty = false;
+        snapshot.adjustmentActive = false;
+        snapshot.persistenceState = client::EditorPersistenceState::Clean;
         return client::EditorResult::success(snapshot);
     }
 
     client::EditorSnapshot snapshot;
     int clearCount{0};
+    int saveCount{0};
 };
 
 // 목적: Qt path를 byte 길이가 보존된 UTF-8 client path로 변환
@@ -333,6 +337,35 @@ TEST(CatalogSessionOrchestratorTest, BlocksDirtyOrActiveAdjustmentTransitionWith
     ASSERT_TRUE(replaced.hasValue());
     EXPECT_EQ(1, editorClient.clearCount);
     EXPECT_FALSE(editorClient.snapshot.hasSelection);
+}
+
+TEST(CatalogSessionOrchestratorTest, FlushesAutoSaveStateBeforeCatalogTransition)
+{
+    (void)test::application();
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const QString catalogPath = QDir(directory.path()).filePath(QStringLiteral("autosave.flexraw-catalog"));
+    ASSERT_TRUE(createCatalogFile(catalogPath));
+    CatalogOrchestrator catalogOrchestrator;
+    TestEditorClient editorClient;
+    CatalogSessionOrchestrator sessionClient(catalogOrchestrator, editorClient);
+    ASSERT_TRUE(sessionClient
+                    .openCatalog({toClientPath(catalogPath),
+                                  client::CatalogOpenMode::OpenExisting,
+                                  client::CatalogReplacementPolicy::Reject})
+                    .hasValue());
+    editorClient.snapshot.hasSelection = true;
+    editorClient.snapshot.dirty = true;
+    editorClient.snapshot.adjustmentActive = true;
+    editorClient.snapshot.persistenceMode = client::EditorPersistenceMode::AutoSave;
+    editorClient.snapshot.persistenceState = client::EditorPersistenceState::Pending;
+
+    const client::CatalogSessionResult closed = sessionClient.closeCatalog();
+
+    ASSERT_TRUE(closed.hasValue());
+    EXPECT_FALSE(closed.value().isOpen);
+    EXPECT_EQ(1, editorClient.saveCount);
+    EXPECT_EQ(1, editorClient.clearCount);
 }
 
 }  // namespace

@@ -11,7 +11,7 @@
 
 #include "export_command_service.h"
 
-namespace flexraw::ui::cli
+namespace flexraw::ui::console
 {
 namespace
 {
@@ -187,4 +187,4 @@ TEST(ExportCommandServiceTest, ExportsRasterFolderInParallel)
 }
 
 }  // namespace
-}  // namespace flexraw::ui::cli
+}  // namespace flexraw::ui::console

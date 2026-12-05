@@ -155,6 +155,8 @@ client::EditorDevelopParams toClientDevelopParams(const types::DevelopParams& pa
     snapshot.pointCurveMidtones = params.pointCurveMidtones;
     snapshot.pointCurveHighlights = params.pointCurveHighlights;
     snapshot.pointCurveWhite = params.pointCurveWhite;
+    snapshot.rightAngleRotation = params.rightAngleRotation;
+    snapshot.crop = params.crop;
     return snapshot;
 }
 
@@ -195,6 +197,8 @@ types::DevelopParams fromClientDevelopParams(const client::EditorDevelopParams& 
     value.pointCurveMidtones = params.pointCurveMidtones;
     value.pointCurveHighlights = params.pointCurveHighlights;
     value.pointCurveWhite = params.pointCurveWhite;
+    value.rightAngleRotation = params.rightAngleRotation;
+    value.crop = params.crop;
     return value;
 }
 

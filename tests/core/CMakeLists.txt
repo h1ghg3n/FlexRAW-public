@@ -15,15 +15,18 @@ target_sources(flexraw_core_tests PRIVATE
     clipping_test.cpp
     color_test.cpp
     folder_scanner_test.cpp
+    geometry_test.cpp
     develop_test.cpp
     develop_params_validation_test.cpp
     histogram_test.cpp
     measurement_test.cpp
     render_test.cpp
     develop_history_test.cpp
+    local_mask_recipe_test.cpp
     develop_processing_test.cpp
     export_test.cpp
     preview_cache_test.cpp
+    preview_source_binding_test.cpp
     rgba8_image_view_test.cpp
     raw_file_reader_test.cpp
     source_binding_test.cpp
@@ -35,6 +38,7 @@ target_sources(flexraw_core_tests PRIVATE
 
 target_link_libraries(flexraw_core_tests PRIVATE
     flexraw_core
+    flexraw_core_export_qt_adapter
     GTest::gtest
 )
 

@@ -11,6 +11,7 @@
 #include "catalog_folder_client.h"
 #include "catalog_inclusion_client.h"
 #include "catalog_photo_client.h"
+#include "catalog_preset_repository.h"
 #include "catalog_project_client.h"
 #include "folder_import_client.h"
 #include "source_fingerprint.h"
@@ -24,6 +25,7 @@ class CatalogDatabase;
 class CatalogDevelopRepository;
 class CatalogFolderImporter;
 class CatalogPhotoRepository;
+class CatalogPresetRepository;
 class CatalogProjectRepository;
 }  // namespace flexraw::core::catalog
 
@@ -201,6 +203,33 @@ public:
                                                            const types::DevelopParams& params,
                                                            types::DevelopRevision expectedRevision);
 
+    // 목적: global/local 전체 recipe를 같은 persisted revision으로 원자 저장
+    // 입력: photo identity, 검증할 recipe와 expected persisted revision
+    // 출력: 저장 후 전체 photo state 또는 validation/conflict/database 오류
+    [[nodiscard]] CatalogPhotoStateResult saveDevelopRecipe(types::PhotoId photoId,
+                                                            const types::DevelopRecipe& recipe,
+                                                            types::DevelopRevision expectedRevision);
+
+    // 목적: active Catalog에 사용자 preset을 추가하거나 같은 category와 이름의 값을 갱신
+    // 입력: definition: 저장할 표시 이름, category와 geometry 제외 Develop parameter
+    // 출력: 저장된 preset identity 또는 session·validation·database 오류
+    [[nodiscard]] catalog::CatalogPresetStoreResult savePreset(const preset::PresetDefinition& definition);
+
+    // 목적: active Catalog에서 identity로 사용자 preset 조회
+    // 입력: presetId: 조회할 positive catalog-local identity
+    // 출력: 저장된 preset 또는 session·validation·not-found·database 오류
+    [[nodiscard]] catalog::CatalogPresetLoadResult loadPreset(qint64 presetId) const;
+
+    // 목적: active Catalog의 사용자 preset을 정렬된 순서로 조회
+    // 입력: 없음
+    // 출력: category와 이름 순서의 preset 목록 또는 session·database 오류
+    [[nodiscard]] catalog::CatalogPresetListResult listPresets() const;
+
+    // 목적: active Catalog에서 identity에 해당하는 사용자 preset 삭제
+    // 입력: presetId: 삭제할 positive catalog-local identity
+    // 출력: 성공 표식 또는 session·validation·not-found·database 오류
+    [[nodiscard]] catalog::CatalogPresetRemoveResult removePreset(qint64 presetId);
+
     // 목적: Qt-free command로 replacement source를 기존 Photo identity의 새 baseline으로 수용
     // 입력: command: develop state를 유지할 fixed-width Photo identity
     // 출력: accepted request context 또는 validation·capability·session 오류
@@ -281,6 +310,12 @@ signals:
     void folderOperationTerminal(const client::FolderOperationTerminal& terminal);
 
 private:
+    // 목적: source 교체/relink가 저장된 local mask basis를 재해석하지 않는지 확인
+    // 입력: 대상 PhotoId와 새 fingerprint
+    // 출력: 동일 source이거나 local이 비었으면 빈 값, 그 외 오류
+    [[nodiscard]] std::optional<types::CoreError> validateLocalMaskSourceTransition(
+        types::PhotoId photoId, const types::SourceFingerprint& fingerprint) const;
+
     enum class FingerprintPurpose
     {
         EstablishBaseline,
@@ -364,6 +399,7 @@ private:
 
     std::unique_ptr<catalog::CatalogDatabase> m_database;
     std::unique_ptr<catalog::CatalogPhotoRepository> m_photoRepository;
+    std::unique_ptr<catalog::CatalogPresetRepository> m_presetRepository;
     std::unique_ptr<catalog::CatalogProjectRepository> m_projectRepository;
     std::unique_ptr<catalog::CatalogDevelopRepository> m_developRepository;
     std::unique_ptr<catalog::CatalogFolderImporter> m_folderImporter;

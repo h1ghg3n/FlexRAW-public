@@ -24,7 +24,7 @@
 #include "qt_folder_import_event_adapter.h"
 #include "test_path_identity_service.h"
 
-namespace flexraw::ui::cli
+namespace flexraw::ui::console
 {
 namespace
 {
@@ -444,4 +444,4 @@ TEST(ConsoleModeWidgetTest, PreservesHelpClearAndGuiCommands)
 }
 
 }  // namespace
-}  // namespace flexraw::ui::cli
+}  // namespace flexraw::ui::console

@@ -4,6 +4,8 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QTemporaryDir>
+#include <QJsonDocument>
+#include <QJsonObject>
 
 #include <gtest/gtest.h>
 
@@ -51,7 +53,9 @@ TEST(PreviewCache, StoresAndLoadsCurrentPreview)
     QImage image(2, 1, QImage::Format_RGBA8888);
     image.fill(Qt::red);
 
-    const PreviewCacheStoreResult storeResult = cache.store(sourcePath, PreviewCacheTier::Standard, QSize{2, 1}, image);
+    const PreviewCacheStoreResult storeResult =
+        cache.store(sourcePath, PreviewCacheTier::Standard, QSize{2, 1}, image, QSize{6000, 4000},
+            PreviewSourceGrid{{6000, 4000}, {2, 1}, 6, true});
     ASSERT_TRUE(storeResult.hasValue()) << storeResult.error().message.toStdString();
 
     const PreviewCacheLookupResult loadResult = cache.load(sourcePath, PreviewCacheTier::Standard, QSize{2, 1});
@@ -59,6 +63,8 @@ TEST(PreviewCache, StoresAndLoadsCurrentPreview)
     ASSERT_TRUE(loadResult.hasValue());
     ASSERT_TRUE(loadResult.value().hit);
     EXPECT_EQ(QColor(Qt::red), loadResult.value().image.pixelColor(0, 0));
+    EXPECT_EQ(QSize(6000, 4000), loadResult.value().sourceSize);
+    EXPECT_EQ(loadResult.value().sourceGrid, (PreviewSourceGrid{{6000, 4000}, {2, 1}, 6, true}));
 }
 
 TEST(PreviewCache, InvalidatesEntryWhenSourceMtimeChanges)
@@ -87,6 +93,117 @@ TEST(PreviewCache, InvalidatesEntryWhenSourceMtimeChanges)
 
     ASSERT_TRUE(loadResult.hasValue());
     EXPECT_FALSE(loadResult.value().hit);
+}
+
+TEST(PreviewCache, DoesNotPersistStandardSourceWithoutGridProof)
+{
+    QTemporaryDir folder;
+    const QString source = QDir(folder.path()).filePath(QStringLiteral("source.dng"));
+    ASSERT_TRUE(createSourceFile(source));
+    PreviewCache cache(QDir(folder.path()).filePath(QStringLiteral("cache")));
+    QImage image(2, 1, QImage::Format_RGBA8888);
+    image.fill(Qt::red);
+    ASSERT_TRUE(cache.store(source, PreviewCacheTier::Standard, {2, 1}, image, QSize{6000, 4000}).hasValue());
+    const auto loaded = cache.load(source, PreviewCacheTier::Standard, {2, 1});
+    ASSERT_TRUE(loaded.hasValue());
+    EXPECT_FALSE(loaded.value().hit);
+    EXPECT_TRUE(cache.store(QDir(folder.path()).filePath(QStringLiteral("missing.dng")),
+        PreviewCacheTier::Standard, {2, 1}, image, QSize{6000, 4000}).hasError());
+    EXPECT_TRUE(cache
+                    .store(source,
+                           PreviewCacheTier::Standard,
+                           {2, 1},
+                           image,
+                           QSize{6000, 4000},
+                           PreviewSourceGrid{{6000, 4000}, {3, 1}, 6, true})
+                    .hasError());
+}
+
+TEST(PreviewCache, ThumbnailWithoutSourceGeometryKeepsItAbsent)
+{
+    QTemporaryDir folder;
+    const QString source = QDir(folder.path()).filePath(QStringLiteral("source.dng"));
+    ASSERT_TRUE(createSourceFile(source));
+    PreviewCache cache(QDir(folder.path()).filePath(QStringLiteral("cache")));
+    QImage image(2, 1, QImage::Format_RGBA8888);
+    image.fill(Qt::red);
+    ASSERT_TRUE(cache.store(source, PreviewCacheTier::Thumbnail, {2, 1}, image).hasValue());
+    const auto loaded = cache.load(source, PreviewCacheTier::Thumbnail, {2, 1});
+    ASSERT_TRUE(loaded.hasValue());
+    ASSERT_TRUE(loaded.value().hit);
+    EXPECT_FALSE(loaded.value().sourceSize);
+    EXPECT_FALSE(loaded.value().sourceGrid);
+}
+
+TEST(PreviewCache, RejectsLegacyMissingFractionalOrContradictoryPersistedGrid)
+{
+    for (int corruption = 0; corruption < 9; ++corruption)
+    {
+        SCOPED_TRACE(corruption);
+        QTemporaryDir folder;
+        const QString source = QDir(folder.path()).filePath(QStringLiteral("source.dng"));
+        ASSERT_TRUE(createSourceFile(source));
+        const QString root = QDir(folder.path()).filePath(QStringLiteral("cache"));
+        PreviewCache cache(root);
+        QImage image(2, 1, QImage::Format_RGBA8888);
+        image.fill(Qt::red);
+        ASSERT_TRUE(cache
+                        .store(source,
+                               PreviewCacheTier::Standard,
+                               {2, 1},
+                               image,
+                               QSize{6000, 4000},
+                               PreviewSourceGrid{{6000, 4000}, {2, 1}, 6, true})
+                        .hasValue());
+        QDir entries(QDir(root).filePath(QStringLiteral("standard")));
+        const auto files = entries.entryList({QStringLiteral("*.json")}, QDir::Files);
+        ASSERT_EQ(files.size(), 1);
+        QFile metadata(entries.filePath(files.front()));
+        ASSERT_TRUE(metadata.open(QIODevice::ReadOnly));
+        auto object = QJsonDocument::fromJson(metadata.readAll()).object();
+        metadata.close();
+        auto grid = object.value(QStringLiteral("sourceGrid")).toObject();
+        switch (corruption)
+        {
+        case 0:
+            object.insert(QStringLiteral("formatVersion"), 7);
+            break;
+        case 1:
+            object.remove(QStringLiteral("sourceGrid"));
+            break;
+        case 2:
+            grid.insert(QStringLiteral("orientationApplied"), false);
+            break;
+        case 3:
+            grid.insert(QStringLiteral("proxyWidth"), 2.5);
+            break;
+        case 4:
+            grid.insert(QStringLiteral("fullWidth"), QStringLiteral("6000"));
+            break;
+        case 5:
+            grid.insert(QStringLiteral("proxyWidth"), 3);
+            break;
+        case 6:
+            object.insert(QStringLiteral("sourceWidth"), 0);
+            break;
+        case 7:
+            grid.insert(QStringLiteral("orientation"), 9);
+            break;
+        case 8:
+            object.insert(QStringLiteral("sourceWidth"), 6000.5);
+            break;
+        }
+        if (corruption != 1)
+        {
+            object.insert(QStringLiteral("sourceGrid"), grid);
+        }
+        ASSERT_TRUE(metadata.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        ASSERT_GT(metadata.write(QJsonDocument(object).toJson()), 0);
+        metadata.close();
+        const auto loaded = cache.load(source, PreviewCacheTier::Standard, {2, 1});
+        ASSERT_TRUE(loaded.hasValue());
+        EXPECT_FALSE(loaded.value().hit);
+    }
 }
 
 } // namespace

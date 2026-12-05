@@ -31,6 +31,8 @@ enum class DevelopParamsValidationIssue : std::uint8_t
     ToneCurveOutOfRange,
     PointCurveOutOfRange,
     HslOutOfRange,
+    RightAngleRotationInvalid,
+    CropOutOfRange,
 };
 
 // 목적: Develop parameter에서 첫 번째 허용 범위 위반을 neutral 값으로 식별

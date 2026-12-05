@@ -5,6 +5,13 @@
 namespace flexraw::core::client
 {
 
+struct PreviewRequestId
+{
+    std::uint64_t value{0};
+
+    bool operator==(const PreviewRequestId&) const = default;
+};
+
 struct ClientPhotoId
 {
     std::int64_t value{0};

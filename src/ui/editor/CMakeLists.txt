@@ -15,7 +15,16 @@ target_sources(flexraw_ui_editor PRIVATE
     histogram_widget.h
     hsl_mixer_widget.cpp
     hsl_mixer_widget.h
+    local_mask_panel.cpp
+    local_mask_panel.h
+    local_mask_controller.cpp
+    local_mask_controller.h
+    local_mask_overlay.cpp
+    local_mask_overlay.h
+    preset_panel.cpp
+    preset_panel.h
     preview_widget.h
+    preview_camera_projection.h
 )
 
 target_include_directories(flexraw_ui_editor PUBLIC

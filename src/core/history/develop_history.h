@@ -7,6 +7,7 @@
 #include <QVector>
 
 #include "develop_params.h"
+#include "develop_recipe.h"
 #include "operation_types.h"
 
 namespace flexraw::core::history
@@ -15,6 +16,45 @@ namespace flexraw::core::history
 class DevelopHistory final
 {
 public:
+    // 목적: 사진의 전체 recipe history를 persisted baseline으로 최초 초기화
+    // 입력: photoKey: session identity, initialRecipe: 검증된 저장 recipe
+    // 출력: 이미 존재하는 session 값 또는 최초 recipe
+    [[nodiscard]] types::DevelopRecipe selectRecipe(const QString& photoKey, const types::DevelopRecipe& initialRecipe);
+
+    // 목적: 사진의 현재 전체 recipe snapshot 조회
+    // 입력: photoKey: session identity
+    // 출력: 현재 recipe 또는 history가 없으면 기본값
+    [[nodiscard]] types::DevelopRecipe currentRecipe(const QString& photoKey) const;
+
+    // 목적: 검증된 global/local 변경을 동일 undo stack에 기록
+    // 입력: photoKey: 대상, recipe: caller가 검증한 전체 immutable 값
+    // 출력: 변경을 기록했으면 true; no-op이면 false
+    [[nodiscard]] bool updateRecipe(const QString& photoKey, const types::DevelopRecipe& recipe);
+
+    // 목적: 전체 recipe history의 한 단계를 되돌림
+    // 입력: photoKey: 대상 identity
+    // 출력: local을 포함한 복원 snapshot 또는 undo가 없으면 빈 값
+    [[nodiscard]] std::optional<types::DevelopRecipe> undoRecipe(const QString& photoKey);
+
+    // 목적: 전체 recipe history의 한 단계를 다시 적용
+    // 입력: photoKey: 대상 identity
+    // 출력: local을 포함한 복원 snapshot 또는 redo가 없으면 빈 값
+    [[nodiscard]] std::optional<types::DevelopRecipe> redoRecipe(const QString& photoKey);
+
+    // 목적: legacy global undo가 top entry를 누락 없이 처리할 수 있는지 확인
+    // 입력: photoKey: 대상 identity
+    // 출력: undo가 가능하고 local document가 변하지 않으면 true
+    [[nodiscard]] bool canUndoGlobal(const QString& photoKey) const;
+
+    // 목적: legacy global redo가 top entry를 누락 없이 처리할 수 있는지 확인
+    // 입력: photoKey: 대상 identity
+    // 출력: redo가 가능하고 local document가 변하지 않으면 true
+    [[nodiscard]] bool canRedoGlobal(const QString& photoKey) const;
+
+    // 목적: committed local document의 session revision 조회
+    // 입력: photoKey: 대상 identity
+    // 출력: local 변경/undo/redo마다 증가하는 revision 또는 0
+    [[nodiscard]] types::DevelopRevision localRevision(const QString& photoKey) const;
     // 목적: 지정 사진의 현재 develop 상태를 반환하고 없으면 기본값으로 초기화
     // 입력: photoPath: 사진별 history를 구분할 정규화된 파일 경로
     // 출력: 현재 DevelopParams 값
@@ -73,13 +113,21 @@ public:
 private:
     struct PhotoHistory
     {
-        types::DevelopParams currentParams;
-        QVector<types::DevelopParams> undoStack;
-        QVector<types::DevelopParams> redoStack;
+        types::DevelopRecipe recipe;
+        QVector<types::DevelopRecipe> undoStack;
+        QVector<types::DevelopRecipe> redoStack;
         types::DevelopRevision revision{0};
+        types::DevelopRevision localRevision{0};
         bool editInProgress{false};
         bool editRecorded{false};
     };
+
+    // 목적: 하나의 history entry를 반대 stack으로 옮기고 해당 content revision만 증가
+    // 입력: state: 소유 history, from/to: 동일 사진의 undo 또는 redo stack
+    // 출력: 전체 recipe 복원과 global/local revision 갱신
+    static void restoreRecipe(PhotoHistory& state,
+                              QVector<types::DevelopRecipe>& from,
+                              QVector<types::DevelopRecipe>& to);
 
     // 목적: 사진 경로의 history state를 반환하고 없으면 생성
     // 입력: photoPath: history를 조회할 사진 경로

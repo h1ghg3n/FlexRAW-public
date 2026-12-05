@@ -32,6 +32,7 @@ struct ExportDialogSource
     QString catalogPath;
     std::optional<core::types::DevelopParams> developParams;
     bool useDefaultDevelopParamsWhenCatalogPhotoMissing{false};
+    std::optional<core::client::ExportRecipeSnapshot> recipeOverride;
 };
 
 class ExportDialog final : public QDialog

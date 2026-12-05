@@ -8,7 +8,10 @@
 #include "client_error.h"
 #include "client_identity.h"
 #include "client_result.h"
+#include "editor_recipe_types.h"
 #include "hsl_params.h"
+#include "normalized_crop.h"
+#include "right_angle_rotation.h"
 
 namespace flexraw::core::client
 {
@@ -17,6 +20,19 @@ enum class EditorWhiteBalanceMode : std::uint8_t
 {
     AsShot,
     Custom,
+};
+
+enum class EditorPersistenceMode : std::uint8_t
+{
+    ExplicitOnly,
+    AutoSave,
+};
+
+enum class EditorPersistenceState : std::uint8_t
+{
+    Clean,
+    Pending,
+    Failed,
 };
 
 struct EditorDevelopParams
@@ -50,22 +66,10 @@ struct EditorDevelopParams
     float pointCurveMidtones{0.0F};
     float pointCurveHighlights{0.0F};
     float pointCurveWhite{0.0F};
+    types::RightAngleRotation rightAngleRotation{types::RightAngleRotation::None};
+    types::NormalizedCrop crop;
 
     bool operator==(const EditorDevelopParams&) const = default;
-};
-
-struct SessionDevelopRevision
-{
-    std::uint64_t value{0};
-
-    bool operator==(const SessionDevelopRevision&) const = default;
-};
-
-struct PersistedDevelopRevision
-{
-    std::uint64_t value{0};
-
-    bool operator==(const PersistedDevelopRevision&) const = default;
 };
 
 struct EditorSourceSnapshot
@@ -102,6 +106,20 @@ struct EditorSnapshot
     bool adjustmentActive{false};
     bool canUndo{false};
     bool canRedo{false};
+    EditorPersistenceMode persistenceMode{EditorPersistenceMode::ExplicitOnly};
+    EditorPersistenceState persistenceState{EditorPersistenceState::Clean};
+    std::optional<ClientError> persistenceError;
+
+    types::LocalMaskDocument sourceFixedLocalMasks;
+    EditorContentRevision contentRevision;
+    std::optional<EditorMaskProjection> maskProjection;
+    std::optional<LocalMaskDraftSnapshot> localMaskDraft;
+    // canUndo/canRedo와 dirty/persistedRevision은 전체 recipe입니다. Legacy mutation은 local top을 건너뛰지 않습니다.
+    bool legacyUndoSupported{false};
+    bool legacyRedoSupported{false};
+    bool anyEditActive{false};
+    bool localMaskMutationAvailable{false};
+    std::optional<ClientError> recipeProcessingError;
 
     bool operator==(const EditorSnapshot&) const = default;
 };
@@ -169,17 +187,17 @@ public:
     // 출력: Adjustment가 종료된 snapshot 또는 현재 state 오류
     [[nodiscard]] virtual EditorResult endAdjustment() = 0;
 
-    // 목적: 현재 Photo의 마지막 Develop Adjustment를 되돌림
+    // 목적: local document가 변하지 않는 aggregate history top을 legacy global surface에서 되돌림
     // 입력: 없음
-    // 출력: 되돌린 snapshot 또는 selection·history 상태 오류
+    // 출력: 되돌린 snapshot 또는 selection·history 오류; local top은 UnsupportedFormat
     [[nodiscard]] virtual EditorResult undoDevelop() = 0;
 
-    // 목적: 현재 Photo에서 마지막으로 되돌린 Develop Adjustment를 다시 적용
+    // 목적: local document가 변하지 않는 aggregate history top을 legacy global surface에서 재적용
     // 입력: 없음
-    // 출력: 다시 적용한 snapshot 또는 selection·history 상태 오류
+    // 출력: 다시 적용한 snapshot 또는 selection·history 오류; local top은 UnsupportedFormat
     [[nodiscard]] virtual EditorResult redoDevelop() = 0;
 
-    // 목적: dirty Develop state를 optimistic persisted revision으로 저장
+    // 목적: global/local 전체 recipe를 같은 optimistic persisted revision으로 저장
     // 입력: 없음
     // 출력: 저장된 baseline과 revision snapshot 또는 conflict·database 오류
     [[nodiscard]] virtual EditorResult saveDevelopState() = 0;

@@ -20,6 +20,9 @@ enum class DisplayPresentationSlot : std::uint8_t
 {
     Current,
     Comparison,
+    CropEditing,
+    Detail,
+    EditableTool,
 };
 
 enum class DisplayPresentationFallbackReason : std::uint8_t
@@ -54,17 +57,17 @@ public:
     [[nodiscard]] bool setScreen(const QScreen* screen);
 
     // 목적: immutable monitor-neutral frame을 slot에 저장하고 current profile로 표시 변환
-    // 입력: slot: current 또는 comparison surface, frame: BGRA8/top-down/sRGB frame
+    // 입력: slot: current/comparison/crop-edit/detail surface, frame: BGRA8/top-down/sRGB frame
     // 출력: current presentation generation에 대응하는 transformed image 또는 sRGB fallback
     [[nodiscard]] QImage presentFrame(DisplayPresentationSlot slot, const core::client::DisplayFrame& frame);
 
     // 목적: 더 이상 유효하지 않은 frame과 monitor별 transformed cache 제거
-    // 입력: slot: 비울 current 또는 comparison surface
+    // 입력: slot: 비울 current/comparison/crop-edit/detail surface
     // 출력: 해당 slot의 source/cache lifetime 종료
     void clearFrame(DisplayPresentationSlot slot);
 
     // 목적: current target/profile generation에 대응하는 slot image 조회
-    // 입력: slot: current 또는 comparison surface
+    // 입력: slot: current/comparison/crop-edit/detail surface
     // 출력: current transformed image, sRGB fallback 또는 frame이 없으면 null image
     [[nodiscard]] QImage presentedFrame(DisplayPresentationSlot slot) const;
 
@@ -102,7 +105,7 @@ private:
     };
 
     // 목적: enum slot을 fixed cache array index로 변환
-    // 입력: slot: current 또는 comparison surface
+    // 입력: slot: current/comparison/crop-edit surface
     // 출력: m_frames의 유효 index
     [[nodiscard]] static std::size_t slotIndex(DisplayPresentationSlot slot) noexcept;
 
@@ -111,9 +114,9 @@ private:
     // 출력: current generation image를 cache에 저장
     void reprojectFrame(DisplayPresentationSlot slot);
 
-    // 목적: 두 presentation slot의 retained source를 새 target/profile로 다시 투영
+    // 목적: 네 presentation slot의 retained source를 새 target/profile로 다시 투영
     // 입력: 없음
-    // 출력: current와 comparison cache가 같은 generation으로 갱신됨
+    // 출력: current/comparison/crop-edit/detail cache가 같은 generation으로 갱신됨
     void reprojectFrames();
 
     platform::IDisplayProfileService* m_profileService{nullptr};
@@ -123,7 +126,7 @@ private:
     QByteArray m_profileHash;
     DisplayPresentationFallbackReason m_fallbackReason{DisplayPresentationFallbackReason::ServiceUnavailable};
     std::uint64_t m_presentationGeneration{1};
-    std::array<CachedFrame, 2> m_frames;
+    std::array<CachedFrame, 5> m_frames;
 };
 
 }  // namespace flexraw::ui::facade

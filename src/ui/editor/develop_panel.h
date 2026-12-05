@@ -10,6 +10,8 @@
 class QComboBox;
 class QFormLayout;
 class QSpinBox;
+class QToolButton;
+class QVBoxLayout;
 
 namespace flexraw::core::develop
 {
@@ -23,6 +25,7 @@ namespace flexraw::ui::editor
 class HistogramWidget;
 class AdjustmentParameterControl;
 class HslMixerWidget;
+class PresetPanel;
 struct AdjustmentParameterConfiguration;
 
 class DevelopPanel : public QWidget
@@ -34,6 +37,16 @@ public:
     // 입력: parent: Qt 부모 widget
     // 출력: 초기화된 DevelopPanel 객체
     explicit DevelopPanel(QWidget* parent = nullptr);
+
+    // 목적: Catalog Preset section을 adjustment scroll content의 선두에 조립
+    // 입력: presetPanel: MainWindow가 소유권을 전달하는 concrete Preset panel
+    // 출력: 부분 drawer에서도 Preset을 포함한 전체 adjustment content scroll 가능
+    void setPresetPanel(PresetPanel* presetPanel);
+
+    // 목적: Preset section과 scroll interaction은 유지하고 Develop adjustment control만 활성화 상태 변경
+    // 입력: enabled: 현재 source에 Develop adjustment를 적용할 수 있으면 true
+    // 출력: histogram, adjustment section과 reset action의 활성 상태 갱신
+    void setAdjustmentControlsEnabled(bool enabled);
 
     // 목적: 현재 panel에 설정된 develop parameter 읽기 전용 참조 반환
     // 입력: 없음
@@ -59,6 +72,11 @@ public:
     // 입력: clipping: shadow/highlight/전체 preview pixel 수
     // 출력: histogram clipping indicator 갱신
     void setClippingSummary(const core::develop::ClippingSummary& clipping);
+
+    // 목적: current Final clipping 분석을 기다리는 상태 표시
+    // 입력: 없음
+    // 출력: 이전 분석값 대신 pending indicator 표시
+    void setClippingAnalysisPending();
 
     // 목적: 새 preview를 기다리는 동안 이전 histogram 표시를 제거
     // 입력: 없음
@@ -167,6 +185,8 @@ private:
     AdjustmentParameterControl* m_whiteBalanceTintControl{nullptr};
     HistogramWidget* m_histogramWidget{nullptr};
     HslMixerWidget* m_hslMixer{nullptr};
+    QVBoxLayout* m_contentLayout{nullptr};
+    QToolButton* m_resetButton{nullptr};
     std::vector<ParameterControlBinding> m_parameterControls;
     AdjustmentControlStyle m_adjustmentControlStyle{AdjustmentControlStyle::Classic};
     bool m_adjustmentInProgress{false};

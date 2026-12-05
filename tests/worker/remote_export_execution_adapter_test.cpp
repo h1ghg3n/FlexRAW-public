@@ -92,6 +92,30 @@ public:
     return {target, item};
 }
 
+TEST(RemoteExportExecutionAdapterTest, RejectsEveryNonemptyLocalDocumentBeforeNetworkOrAcceptance)
+{
+    auto executor = std::make_unique<RecordingRemoteExecutor>();
+    const auto* recorded = executor.get();
+    RemoteExportExecutionAdapter adapter(std::move(executor));
+    core::types::CancellationSource cancellation;
+    for (int state = 0; state < 3; ++state)
+    {
+        auto [target, item] =
+            makeOperation(QStringLiteral("C:/unmapped/input.arw"), QStringLiteral("C:/unmapped/output.png"), {}, {});
+        item.request.recipeOverride = core::types::DevelopRecipe{};
+        core::types::LocalExposureMask mask;
+        mask.enabled = state != 1;
+        mask.exposureEv = state == 2 ? 0.0F : 1.0F;
+        item.request.recipeOverride->localMasks.masks.push_back(mask);
+        bool accepted = false;
+        const auto result = adapter.execute(target, item, cancellation.token(), [&] { accepted = true; });
+        ASSERT_TRUE(result.hasError());
+        EXPECT_EQ(result.error().code, core::orchestration::RemoteExportFailureCode::Ineligible);
+        EXPECT_FALSE(accepted);
+        EXPECT_EQ(recorded->executeCount, 0);
+    }
+}
+
 TEST(RemoteExportExecutionAdapterTest, MapsSharedStorageAndRestoresDesktopOutputPath)
 {
     QTemporaryDir sourceRoot;

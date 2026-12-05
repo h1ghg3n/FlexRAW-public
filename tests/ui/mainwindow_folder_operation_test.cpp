@@ -29,6 +29,7 @@
 #include "qt_source_resolution_event_source.h"
 #include "qt_worker_profile_settings_adapter.h"
 #include "test_path_identity_service.h"
+#include "test_preset_client.h"
 
 namespace flexraw::ui::mainwindow
 {
@@ -93,7 +94,13 @@ public:
           exportOrchestrator(
               std::make_unique<core::orchestration::FileExportPipeline>(::flexraw::test::testPathIdentityService())),
           exportAdapter(exportOrchestrator, workerProfiles),
-          window(catalogEditorFacade, exportAdapter, exportAdapter, exportDefaults, applicationSettings, workerProfiles)
+          window(catalogEditorFacade,
+                 ::flexraw::ui::test_support::emptyPresetClient(),
+                 exportAdapter,
+                 exportAdapter,
+                 exportDefaults,
+                 applicationSettings,
+                 workerProfiles)
     {}
 
     QTemporaryDir settingsDirectory;

@@ -1,5 +1,6 @@
 #include "settings_dialog.h"
 
+#include <QCheckBox>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDialogButtonBox>
@@ -13,6 +14,7 @@
 #include "editor_settings.h"
 #include "export_defaults_page.h"
 #include "general_settings_page.h"
+#include "performance_settings_page.h"
 #include "settings_page_header.h"
 #include "worker_profiles_page.h"
 
@@ -29,11 +31,44 @@ struct ViewSettingsPage
 {
     QWidget* page{nullptr};
     QComboBox* adjustmentControlStyle{nullptr};
+    QComboBox* workspaceLayoutMode{nullptr};
+    QCheckBox* reduceMotionAndEffects{nullptr};
 };
 
-// 목적: frontend-only adjustment presentation을 독립 View page로 구성
+struct WorkspaceSettingsControls
+{
+    QComboBox* layoutMode{nullptr};
+    QCheckBox* reduceMotionAndEffects{nullptr};
+};
+
+// 목적: workspace layout과 motion/effect preference control을 View page에 추가
+// 입력: page: control 부모, layout: group을 추가할 View page layout
+// 출력: SettingsDialog가 복원·저장할 selector와 checkbox
+[[nodiscard]] WorkspaceSettingsControls addWorkspaceSettingsControls(QWidget* page, QVBoxLayout& layout)
+{
+    const auto text = [](const char* source) { return QCoreApplication::translate("SettingsDialog", source); };
+    auto* workspaceGroup = new QGroupBox(text("Workspace"), page);
+    auto* workspaceLayout = new QFormLayout(workspaceGroup);
+    auto* layoutMode = new QComboBox(workspaceGroup);
+    layoutMode->setObjectName(QStringLiteral("workspaceLayoutModeComboBox"));
+    layoutMode->addItem(text("Docked"), static_cast<int>(WorkspaceLayoutMode::Docked));
+    layoutMode->addItem(text("Edge Drawer"), static_cast<int>(WorkspaceLayoutMode::EdgeDrawer));
+    workspaceLayout->addRow(text("Layout"), layoutMode);
+    auto* reduceMotion = new QCheckBox(text("Reduce motion and effects"), workspaceGroup);
+    reduceMotion->setObjectName(QStringLiteral("reduceMotionAndEffectsCheckBox"));
+    workspaceLayout->addRow(QString{}, reduceMotion);
+    auto* description = new QLabel(
+        text("Docked keeps the fixed three-column workspace. Edge Drawer lets panels reveal more of the Preview."),
+        workspaceGroup);
+    description->setWordWrap(true);
+    workspaceLayout->addRow(QString{}, description);
+    layout.addWidget(workspaceGroup);
+    return {layoutMode, reduceMotion};
+}
+
+// 목적: frontend-only adjustment와 workspace presentation을 독립 View page로 구성
 // 입력: parent: Settings tab widget
-// 출력: page widget과 SettingsDialog가 저장할 control style selector
+// 출력: page widget과 SettingsDialog가 저장할 presentation control
 [[nodiscard]] ViewSettingsPage createViewSettingsPage(QWidget* parent)
 {
     const auto text = [](const char* source) { return QCoreApplication::translate("SettingsDialog", source); };
@@ -55,8 +90,9 @@ struct ViewSettingsPage
     description->setWordWrap(true);
     adjustmentLayout->addRow(QString{}, description);
     layout->addWidget(adjustmentGroup);
+    const WorkspaceSettingsControls workspace = addWorkspaceSettingsControls(page, *layout);
     layout->addStretch(1);
-    return {page, controlStyle};
+    return {page, controlStyle, workspace.layoutMode, workspace.reduceMotionAndEffects};
 }
 
 // 목적: frontend-only Settings window geometry와 마지막 page 복원
@@ -111,7 +147,8 @@ SettingsDialog::SettingsDialog(QSettings& settings,
                                core::client::IWorkerHealthClient* const workerHealthClient,
                                core::client::IWorkerHealthEventSource* const workerHealthEventSource,
                                core::client::ICatalogStartupSettingsClient* const catalogStartupSettingsClient,
-                               QWidget* parent)
+                               QWidget* parent,
+                               core::client::IRuntimeResourceSettingsClient* resourceSettingsClient)
     : QDialog(parent), m_settings(settings)
 {
     setWindowTitle(tr("Settings"));
@@ -132,6 +169,8 @@ SettingsDialog::SettingsDialog(QSettings& settings,
     }
     const ViewSettingsPage view = createViewSettingsPage(tabs);
     m_adjustmentControlStyleComboBox = view.adjustmentControlStyle;
+    m_workspaceLayoutModeComboBox = view.workspaceLayoutMode;
+    m_reduceMotionAndEffectsCheckBox = view.reduceMotionAndEffects;
     tabs->addTab(view.page, tr("View"));
     auto* workerProfilesPage =
         new WorkerProfilesPage(workerProfileClient, workerHealthClient, workerHealthEventSource, tabs);
@@ -139,6 +178,11 @@ SettingsDialog::SettingsDialog(QSettings& settings,
     tabs->addTab(workerProfilesPage, tr("Workers"));
     m_exportDefaultsPage = new ExportDefaultsPage(exportDefaultsClient, workerProfileClient, tabs);
     tabs->addTab(m_exportDefaultsPage, tr("Export"));
+    if (resourceSettingsClient)
+    {
+        m_performanceSettingsPage = new PerformanceSettingsPage(*resourceSettingsClient, tabs);
+        tabs->addTab(m_performanceSettingsPage, tr("Performance"));
+    }
     connect(tabs, &QTabWidget::currentChanged, this, [this, tabs](const int index) {
         if (tabs->widget(index) == m_exportDefaultsPage)
         {
@@ -148,13 +192,23 @@ SettingsDialog::SettingsDialog(QSettings& settings,
     layout->addWidget(tabs);
     restoreDialogState(m_settings, *this, *tabs);
 
-    const editor::AdjustmentControlStyle storedStyle = EditorSettings(m_settings).loadAdjustmentControlStyle();
+    const EditorSettings editorSettings(m_settings);
+    const editor::AdjustmentControlStyle storedStyle = editorSettings.loadAdjustmentControlStyle();
     m_adjustmentControlStyleComboBox->setCurrentIndex(
         m_adjustmentControlStyleComboBox->findData(static_cast<int>(storedStyle)));
+    const WorkspaceLayoutMode storedWorkspaceMode = editorSettings.loadWorkspaceLayoutMode();
+    m_workspaceLayoutModeComboBox->setCurrentIndex(
+        m_workspaceLayoutModeComboBox->findData(static_cast<int>(storedWorkspaceMode)));
+    m_reduceMotionAndEffectsCheckBox->setChecked(editorSettings.loadReduceMotionAndEffects());
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
     buttons->setObjectName(QStringLiteral("settingsDialogButtons"));
-    connect(buttons, &QDialogButtonBox::accepted, this, [this] {
+    connect(buttons, &QDialogButtonBox::accepted, this, [this, tabs] {
+        if (m_performanceSettingsPage && !m_performanceSettingsPage->saveSettings())
+        {
+            tabs->setCurrentWidget(m_performanceSettingsPage);
+            return;
+        }
         if (m_generalSettingsPage != nullptr && !m_generalSettingsPage->saveSettings())
         {
             return;
@@ -163,7 +217,10 @@ SettingsDialog::SettingsDialog(QSettings& settings,
         {
             return;
         }
-        EditorSettings(m_settings).saveAdjustmentControlStyle(adjustmentControlStyle());
+        EditorSettings editorSettings(m_settings);
+        editorSettings.saveAdjustmentControlStyle(adjustmentControlStyle());
+        editorSettings.saveWorkspaceLayoutMode(workspaceLayoutMode());
+        editorSettings.saveReduceMotionAndEffects(reduceMotionAndEffects());
         accept();
     });
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
@@ -177,6 +234,22 @@ SettingsDialog::SettingsDialog(QSettings& settings,
 editor::AdjustmentControlStyle SettingsDialog::adjustmentControlStyle() const
 {
     return static_cast<editor::AdjustmentControlStyle>(m_adjustmentControlStyleComboBox->currentData().toInt());
+}
+
+// 목적: dialog에서 현재 선택된 workspace presentation 반환
+// 입력: 없음
+// 출력: Docked 또는 EdgeDrawer mode
+WorkspaceLayoutMode SettingsDialog::workspaceLayoutMode() const
+{
+    return static_cast<WorkspaceLayoutMode>(m_workspaceLayoutModeComboBox->currentData().toInt());
+}
+
+// 목적: dialog에서 drawer motion/effect 감소 선택 반환
+// 입력: 없음
+// 출력: motion/effect 감소가 선택됐으면 true
+bool SettingsDialog::reduceMotionAndEffects() const
+{
+    return m_reduceMotionAndEffectsCheckBox->isChecked();
 }
 
 }  // namespace flexraw::ui::settings

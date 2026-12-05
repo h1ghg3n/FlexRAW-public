@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <optional>
 
 #include <QHash>
@@ -10,6 +11,7 @@
 #include "develop_history.h"
 #include "editor_client.h"
 #include "editor_contracts.h"
+#include "editor_recipe_client.h"
 #include "preview_presentation_client.h"
 
 namespace flexraw::core::orchestration
@@ -22,17 +24,69 @@ struct CatalogSourceUpdate;
 class EditorOrchestrator final : public QObject,
                                  public client::IEditorClient,
                                  public client::IPreviewPresentationClient,
-                                 public client::IPreviewComparisonClient
+                                 public client::IPreviewComparisonClient,
+                                 public client::IPreviewCropEditingClient,
+                                 public client::IPreviewEditableSourceClient,
+                                 public client::IPreviewDetailClient,
+                                 public client::IEditorRecipeClient
 {
     Q_OBJECT
 
 public:
     // 목적: editor session을 catalog-backed persistence와 preview use case에 연결
-    // 입력: previewOrchestrator: preview 실행자, catalogOrchestrator: catalog session, parent: Qt 부모 object
+    // 입력: Preview/Catalog owner, persistence mode, Qt parent와 검증된 full-recipe processing 지원 여부
     // 출력: persisted develop state를 load/save할 수 있는 EditorOrchestrator 객체
     EditorOrchestrator(PreviewOrchestrator& previewOrchestrator,
                        CatalogOrchestrator& catalogOrchestrator,
-                       QObject* parent = nullptr);
+                       client::EditorPersistenceMode persistenceMode = client::EditorPersistenceMode::ExplicitOnly,
+                       QObject* parent = nullptr,
+                       bool localMaskProcessingAvailable = false);
+
+    // 목적: accepted projection에서 mask draft를 시작
+    // 입력: photo/content/projection identity와 신규 종류 또는 기존 mask ID
+    // 출력: active draft snapshot 또는 typed 오류
+    [[nodiscard]] client::EditorResult beginLocalMaskEdit(const client::BeginLocalMaskEditCommand& command) override;
+
+    // 목적: history/persistence를 바꾸지 않고 draft만 갱신
+    // 입력: 최신 session/draft/projection identity와 geometry/EV patch
+    // 출력: 단조 draft revision snapshot 또는 오류
+    [[nodiscard]] client::EditorResult updateLocalMaskDraft(
+        const client::UpdateLocalMaskDraftCommand& command) override;
+
+    // 목적: 최신 draft를 하나의 aggregate history로 확정
+    // 입력: session/base content/draft/projection identity
+    // 출력: committed snapshot 또는 오류
+    [[nodiscard]] client::EditorResult commitLocalMaskEdit(const client::CommitLocalMaskEditCommand& command) override;
+
+    // 목적: active mask draft만 취소
+    // 입력: session ID
+    // 출력: committed snapshot 또는 stale token 오류
+    [[nodiscard]] client::EditorResult cancelLocalMaskEdit(std::uint64_t sessionId) override;
+
+    // 목적: mask enabled를 한 history 단위로 변경
+    // 입력: identity와 enabled 값
+    // 출력: aggregate snapshot 또는 오류
+    [[nodiscard]] client::EditorResult setLocalMaskEnabled(const client::SetLocalMaskEnabledCommand& command) override;
+
+    // 목적: mask를 삭제하고 마지막 삭제면 basis도 정리
+    // 입력: photo/content/mask identity
+    // 출력: aggregate snapshot 또는 오류
+    [[nodiscard]] client::EditorResult removeLocalMask(const client::RemoveLocalMaskCommand& command) override;
+
+    // 목적: stable ID 전체 permutation으로 순서 변경
+    // 입력: photo/content identity와 순서
+    // 출력: aggregate snapshot 또는 오류
+    [[nodiscard]] client::EditorResult reorderLocalMasks(const client::ReorderLocalMasksCommand& command) override;
+
+    // 목적: global/local aggregate history를 되돌림
+    // 입력: photo/content identity
+    // 출력: 전체 recipe snapshot 또는 오류
+    [[nodiscard]] client::EditorResult undoEditor(const client::EditorRecipeCommandTarget& target) override;
+
+    // 목적: global/local aggregate history를 재적용
+    // 입력: photo/content identity
+    // 출력: 전체 recipe snapshot 또는 오류
+    [[nodiscard]] client::EditorResult redoEditor(const client::EditorRecipeCommandTarget& target) override;
 
     // 목적: editor session의 debounce와 active preview를 수명 종료 전에 취소
     // 입력: 없음
@@ -61,10 +115,65 @@ public:
     [[nodiscard]] client::PreviewComparisonResult setPreviewComparison(
         const client::SetPreviewComparisonCommand& command) override;
 
+    // 목적: 현재 보정값을 유지한 full-frame crop 편집 Preview를 시작하거나 해제
+    // 입력: command: 활성화 여부
+    // 출력: crop 편집 상태와 accepted request identity 또는 validation/submit 오류
+    [[nodiscard]] client::PreviewCropEditingResult setPreviewCropEditing(
+        const client::SetPreviewCropEditingCommand& command) override;
+
+    // 목적: 현재 Final frame identity에 묶인 bounded source-detail Preview를 시작하거나 해제
+    // 입력: command: source frame identity와 crop-local pixel region
+    // 출력: detail 상태와 accepted request identity 또는 stale·validation/submit 오류
+    [[nodiscard]] client::PreviewDetailResult setPreviewDetail(const client::SetPreviewDetailCommand& command) override;
+
     // 목적: delivery adapter가 현재 authoritative 비교 활성 상태와 request ID 조회
     // 입력: 없음
     // 출력: frame 복제를 포함하지 않는 비교 command state
     [[nodiscard]] client::PreviewComparisonCommandState previewComparisonState() const noexcept;
+
+    // 목적: delivery adapter가 authoritative crop 편집 활성 상태와 request ID 조회
+    // 입력: 없음
+    // 출력: frame 복제를 포함하지 않는 crop 편집 command state
+    [[nodiscard]] client::PreviewCropEditingCommandState previewCropEditingState() const noexcept;
+
+    // 목적: delivery adapter가 authoritative source-detail 활성 상태와 identity 조회
+    // 입력: 없음
+    // 출력: frame 복제를 포함하지 않는 detail command state
+    [[nodiscard]] client::PreviewDetailCommandState previewDetailState() const noexcept;
+
+    // 목적: Legacy Crop 상태와 독립으로 공통 uncropped source consumer 설정
+    // 입력: enable choice
+    // 출력: 동일 owner의 source request state
+    [[nodiscard]] client::PreviewEditableSourceResult setPreviewEditableSource(
+        const client::SetPreviewEditableSourceCommand& command) override;
+
+    // 목적: 독립 editable-source consumer의 현재 상태 조회
+    // 입력: 없음
+    // 출력: requested flag와 active context
+    [[nodiscard]] client::PreviewEditableSourceCommandState previewEditableSourceState() const;
+
+    // 목적: Adapter가 owner-issued active/accepted context를 role별로 읽음
+    // 입력: concrete Preview role
+    // 출력: immutable context 또는 해당 참조가 없으면 빈 값
+    [[nodiscard]] std::optional<client::PreviewCapturedContext> activePreviewContext(
+        client::PreviewFrameRole role) const;
+
+    // 목적: processing 완료와 별개로 마지막 accepted pixel context 조회
+    // 입력: concrete Preview role
+    // 출력: 마지막 accepted context; 현재 content와의 비교는 captured 값을 사용
+    [[nodiscard]] std::optional<client::PreviewCapturedContext> acceptedPreviewContext(
+        client::PreviewFrameRole role) const;
+
+    // 목적: 새로운 exact detail이 사용할 수 있는 retained Final parent 조회
+    // 입력: Normal 또는 EditableTool role
+    // 출력: 현재 source/content에 유효한 exact parent 또는 빈 값
+    [[nodiscard]] std::optional<client::PreviewExactDetailParent> previewExactDetailParent(
+        client::PreviewFrameRole role) const;
+
+    // 목적: 현재 source read identity를 path/hash 없이 Adapter에 제공
+    // 입력: 없음
+    // 출력: opaque token; source context가 없으면 0
+    [[nodiscard]] client::PreviewSourceBindingToken previewSourceBindingToken() const noexcept;
 
     // 목적: Preview presentation adapter가 현재 target 크기를 owner context에서 조회
     // 입력: 없음
@@ -187,6 +296,29 @@ public:
     [[nodiscard]] std::optional<EditorState> redo(const QSize& targetSize);
 
 signals:
+    // 목적: 독립 editable-source consumer의 state 변경 통지
+    // 입력: 없음; Adapter가 immutable state를 캡처
+    // 출력: state signal
+    void previewEditableSourceStateChanged();
+
+    // 목적: 공통 uncropped source의 실제 accepted frame 전달
+    // 입력: 같은 owner result; Crop/Tool은 같은 frame storage를 project
+    // 출력: shared-source frame signal
+    void previewEditableSourceUpdated(const PreviewResult& result);
+    // 목적: accepted request의 캡처 context를 추정 없이 Adapter로 전달
+    // 입력: owner-issued immutable context
+    // 출력: typed started signal
+    void previewCapturedStarted(const flexraw::core::client::PreviewCapturedContext& context);
+
+    // 목적: warning의 요청 당시 context와 오류를 전달
+    // 입력: captured warning
+    // 출력: typed warning signal
+    void previewCapturedWarning(const flexraw::core::client::PreviewWarning& warning);
+
+    // 목적: 처리 중 request와 retained frame을 분리해 정확한 terminal 전달
+    // 입력: captured terminal; 현재 snapshot fallback 금지
+    // 출력: typed terminal signal
+    void previewCapturedTerminal(const flexraw::core::client::PreviewTerminal& terminal);
     // 목적: Qt-free Editor snapshot 의미가 변경됐음을 event adapter에 알림
     // 입력: 없음; adapter가 owner context에서 immutable snapshot을 즉시 capture
     // 출력: 없음
@@ -262,7 +394,162 @@ signals:
     // 출력: 없음
     void previewComparisonCancelled(types::RequestId requestId);
 
+    // 목적: crop 편집 Preview 활성화·해제 또는 frame invalidation 통지
+    // 입력: 없음
+    // 출력: 없음
+    void previewCropEditingStateChanged();
+
+    // 목적: crop 편집 source의 accepted request identity 통지
+    // 입력: requestId: owner가 발급한 identity
+    // 출력: 없음
+    void previewCropEditingStarted(types::RequestId requestId);
+
+    // 목적: 현재 보정값과 full-frame crop을 가진 crop 편집 source 전달
+    // 입력: result: stale filtering을 통과한 full-frame Preview
+    // 출력: 없음
+    void previewCropEditingUpdated(const PreviewResult& result);
+
+    // 목적: crop 편집 source의 비치명적 pipeline 경고 전달
+    // 입력: issue: accepted crop 편집 request의 diagnostic issue
+    // 출력: 없음
+    void previewCropEditingWarning(const PreviewIssue& issue);
+
+    // 목적: crop 편집 source의 정상 terminal 전달
+    // 입력: requestId: 완료된 request identity
+    // 출력: 없음
+    void previewCropEditingCompleted(types::RequestId requestId);
+
+    // 목적: crop 편집 source의 실패 terminal 전달
+    // 입력: issue: 실패한 request와 error
+    // 출력: 없음
+    void previewCropEditingFailed(const PreviewIssue& issue);
+
+    // 목적: crop 편집 source의 취소 terminal 전달
+    // 입력: requestId: 취소된 request identity
+    // 출력: 없음
+    void previewCropEditingCancelled(types::RequestId requestId);
+
+    // 목적: source-detail 활성화·해제 또는 frame invalidation 통지
+    // 입력: 없음
+    // 출력: 없음
+    void previewDetailStateChanged();
+
+    // 목적: bounded source-detail의 accepted request identity 통지
+    // 입력: requestId: owner가 발급한 identity
+    // 출력: 없음
+    void previewDetailStarted(types::RequestId requestId);
+
+    // 목적: 현재 Final frame identity와 일치하는 bounded source-detail 전달
+    // 입력: result: stale filtering을 통과한 exact-region Preview
+    // 출력: 없음
+    void previewDetailUpdated(const PreviewResult& result);
+
+    // 목적: source-detail의 비치명적 pipeline 경고 전달
+    // 입력: issue: accepted detail request의 diagnostic issue
+    // 출력: 없음
+    void previewDetailWarning(const PreviewIssue& issue);
+
+    // 목적: source-detail의 정상 terminal 전달
+    // 입력: requestId: 완료된 request identity
+    // 출력: 없음
+    void previewDetailCompleted(types::RequestId requestId);
+
+    // 목적: source-detail의 실패 terminal 전달
+    // 입력: issue: 실패한 request와 error
+    // 출력: 없음
+    void previewDetailFailed(const PreviewIssue& issue);
+
+    // 목적: source-detail의 취소 terminal 전달
+    // 입력: requestId: 취소된 request identity
+    // 출력: 없음
+    void previewDetailCancelled(types::RequestId requestId);
+
 private:
+    // 목적: 두 uncropped consumer가 공유하는 단일 request를 제출하고 backing state 기록
+    // 입력: full-frame effective request
+    // 출력: accepted ID 또는 error; consumer flags는 caller가 소유
+    [[nodiscard]] PreviewSubmissionResult submitEditableSourceRequest(PreviewRequest& request);
+
+    // 목적: active flag를 유지한 채 이전 공통 source processing만 취소
+    // 입력: 없음
+    // 출력: captured terminal; retained frame lifetime은 별도
+    void cancelEditableSourceRequest();
+
+    // 목적: viewport 교체에서 consumer 선택을 유지하고 이전 pixels와 processing 무효화
+    // 입력: 없음
+    // 출력: old parent 폐기와 matching cancellation; consumer는 pending 상태 유지
+    void invalidateEditableSourceForViewport();
+
+    // 목적: normal update 뒤 활성 uncropped consumer의 새 content/viewport source를 coalesce
+    // 입력: 없음
+    // 출력: 필요한 경우 같은 owner에서 source refresh
+    void refreshEditableSource();
+
+    // 목적: 공통 source의 retained metadata를 정리하고 독립 consumer pending 여부 유지
+    // 입력: 같은 basis relink에서 consumer를 유지할지 여부
+    // 출력: source state 변경; active terminal은 caller가 발행
+    void clearEditableSourceMetadata(bool keepConsumer);
+
+    // 목적: 정상 same-bytes source binding 갱신에서 tool session을 유지할 수 있는지 확인
+    // 입력: 새 Catalog source record
+    // 출력: 같은 verified basis이면 true
+    [[nodiscard]] bool canKeepEditableSource(const catalog::CatalogPhotoRecord& photo) const;
+
+    // 목적: accepted ID가 없는 submit failure의 원래 context를 전달
+    // 입력: immutable request와 submit error
+    // 출력: request ID 0의 captured context와 typed Failed event
+    [[nodiscard]] client::PreviewCapturedContext reportPreviewSubmissionFailure(const PreviewRequest& request,
+                                                                                const types::CoreError& error);
+    // 목적: accepted request의 context와 geometry 입력을 bounded role slot에 보관
+    // 입력: immutable request와 accepted ID
+    // 출력: 저장 및 typed started event
+    void recordPreviewContext(const PreviewRequest& request, types::RequestId requestId);
+
+    // 목적: 알려진 accepted context에만 terminal 발행
+    // 입력: role/ID/state와 optional error
+    // 출력: active context 정리와 한 번의 typed terminal
+    void finishPreviewContext(client::PreviewFrameRole role,
+                              types::RequestId requestId,
+                              client::PreviewTerminalState state,
+                              std::optional<types::CoreError> error = std::nullopt);
+
+    // 목적: immutable issue context를 matching owner role의 warning으로 투영
+    // 입력: worker issue
+    // 출력: typed warning 또는 stale issue 무시
+    void publishCapturedWarning(const PreviewIssue& issue);
+
+    // 목적: 결과 context가 같은 role의 accepted 요청인지 검사
+    // 입력: result와 expected role
+    // 출력: 모든 captured field가 일치하면 true
+    [[nodiscard]] bool isCurrentPreviewContext(const PreviewResult& result, client::PreviewFrameRole role) const;
+
+    // 목적: source/geometry를 검증해 frame projection을 붙이고 role별 결과 전달
+    // 입력: accepted worker result와 concrete role
+    // 출력: immutable frame 또는 matching typed failure
+    void publishProjectedPreview(const PreviewResult& result, client::PreviewFrameRole role);
+
+    // 목적: 검증된 sampling proof와 immutable effective geometry를 neutral projection으로 연결
+    // 입력: 갱신할 frame과 concrete role
+    // 출력: 오류 또는 검증된 optional projection
+    [[nodiscard]] std::optional<types::CoreError> preparePreviewProjection(PreviewResult& result,
+                                                                           client::PreviewFrameRole role);
+
+    struct PreviewGeometryCapture
+    {
+        types::NormalizedCrop crop;
+        types::RightAngleRotation rotation{types::RightAngleRotation::None};
+        bool requireVerifiedRasterSource{false};
+    };
+
+    std::array<std::optional<client::PreviewCapturedContext>, 4> m_activePreviewContexts;
+    std::array<std::optional<client::PreviewCapturedContext>, 4> m_acceptedPreviewContexts;
+    std::array<std::optional<PreviewGeometryCapture>, 4> m_previewGeometryCaptures;
+    std::array<bool, 4> m_finalPreviewRequiresVerifiedRasterSource{};
+    std::optional<client::PreviewExactDetailParent> m_normalFinalParent;
+    std::optional<client::PreviewExactDetailParent> m_editableFinalParent;
+    std::optional<client::PreviewExactDetailParent> m_detailExactParent;
+    std::optional<types::LocalMaskSourceBasis> m_beforeProjectionBasis;
+    std::optional<client::PreviewFrameProjection> m_beforeProjection;
     // 목적: 공통 timer와 preview event 연결을 먼저 구성하는 delegating constructor
     // 입력: previewOrchestrator: preview request 실행자, parent: Qt 부모 object
     // 출력: public catalog-backed constructor가 완성할 내부 EditorOrchestrator 객체
@@ -272,6 +559,16 @@ private:
     // 입력: 없음
     // 출력: 비교 frame·warning·terminal signal 연결
     void connectPreviewComparisonSignals();
+
+    // 목적: Preview worker 결과를 crop 편집 source lifecycle로 분리
+    // 입력: 없음
+    // 출력: crop 편집 frame·warning·terminal signal 연결
+    void connectPreviewCropEditingSignals();
+
+    // 목적: Preview worker 결과를 bounded source-detail lifecycle로 분리
+    // 입력: 없음
+    // 출력: detail frame·warning·terminal signal 연결
+    void connectPreviewDetailSignals();
 
     enum class PreviewTiming
     {
@@ -324,15 +621,50 @@ private:
     // 출력: 현재 비교 요청과 모든 캡처 identity가 일치하면 true
     [[nodiscard]] bool isCurrentComparison(const PreviewResult& result) const;
 
+    // 목적: 늦은 crop 편집 frame이 현재 session·revision·viewport와 일치하는지 확인
+    // 입력: result: worker가 완료한 full-frame Preview
+    // 출력: 현재 crop 편집 request와 모든 캡처 identity가 일치하면 true
+    [[nodiscard]] bool isCurrentCropEditing(const PreviewResult& result) const;
+
+    // 목적: 늦은 detail frame이 캡처한 Final identity와 현재 session에 일치하는지 확인
+    // 입력: result: worker가 완료한 bounded detail frame
+    // 출력: 현재 detail 요청과 모든 캡처 identity가 일치하면 true
+    [[nodiscard]] bool isCurrentDetail(const PreviewResult& result) const;
+
     // 목적: 현재 비교 요청을 취소하고 보유한 identity와 활성 상태 정리
     // 입력: 없음
     // 출력: accepted 요청이 있었으면 Cancelled terminal과 상태 변경 signal
     void clearPreviewComparison();
 
+    // 목적: 현재 crop 편집 request를 취소하고 보유한 identity와 활성 상태 정리
+    // 입력: 없음
+    // 출력: accepted 요청이 있었으면 Cancelled terminal과 상태 변경 signal
+    void clearPreviewCropEditing(bool keepEditableConsumer = false);
+
+    // 목적: 현재 source-detail request를 취소하고 identity와 활성 상태 정리
+    // 입력: 없음
+    // 출력: accepted 요청이 있었으면 Cancelled terminal과 상태 변경 signal
+    void clearPreviewDetail();
+
     // 목적: 현재 선택 PhotoId의 background source binding transition을 editor state에 반영
     // 입력: update: 완료된 fingerprint request와 갱신된 catalog photo
     // 출력: processing availability와 필요 시 progressive preview 갱신
     void handleSourceBindingUpdated(const CatalogSourceUpdate& update);
+
+    // 목적: 현재 dirty state를 mode에 따라 debounce된 optimistic save 대상으로 예약
+    // 입력: 없음
+    // 출력: AutoSave이면 timer가 재시작되고 snapshot state가 Pending으로 전환됨
+    void scheduleDevelopPersistence();
+
+    // 목적: debounce 만료 시 현재 선택과 revision이 유지된 dirty state 저장
+    // 입력: 없음
+    // 출력: 성공하면 Clean, 실패하면 dirty를 보존한 Failed snapshot 발행
+    void performAutoSave();
+
+    // 목적: AutoSave mode의 pending/failed dirty state를 selection 전환 전에 동기 저장
+    // 입력: 없음
+    // 출력: 저장되거나 저장할 것이 없으면 current state, 실패하면 원래 selection을 유지한 오류
+    [[nodiscard]] EditorStateResult flushAutoSave();
 
     // 목적: 현재 선택 사진의 persisted 또는 session baseline 대비 dirty 여부 계산
     // 입력: 없음
@@ -347,16 +679,87 @@ private:
     PreviewOrchestrator* m_previewOrchestrator{nullptr};
     CatalogOrchestrator* m_catalogOrchestrator{nullptr};
     history::DevelopHistory m_developHistory;
-    QHash<QString, types::DevelopParams> m_sessionBaselines;
+    // 목적: public snapshot에 committed/draft/projection과 capability를 한 상태에서 투영
+    // 입력: snapshot: 기존 global snapshot
+    // 출력: aggregate recipe fields 갱신
+    void populateRecipeSnapshot(client::EditorSnapshot& snapshot) const;
+
+    // 목적: latest accepted Final의 exact source metadata를 검증하고 projection 발급
+    // 입력: result: 이미 current identity 검증을 통과한 frame
+    // 출력: source-fixed/canonical projection과 snapshot invalidation
+    void acceptMaskProjection(const PreviewResult& result);
+
+    // 목적: source/geometry가 바뀐 projection을 폐기하고 active draft 무효화
+    // 입력: 없음
+    // 출력: stale commit을 거절할 상태
+    void resetMaskProjection();
+
+    // 목적: source verification transition을 mask basis와 대조
+    // 입력: photo: 새 verified 또는 unavailable source record
+    // 출력: 동일 basis 유지 또는 명시적 draft invalidation
+    void updateMaskSourceBinding(const catalog::CatalogPhotoRecord& photo);
+
+    // 목적: recipe command의 expected identity와 충돌 상태 검증
+    // 입력: target: photo/content identity
+    // 출력: 오류 또는 빈 값
+    [[nodiscard]] std::optional<client::ClientError> validateRecipeTarget(
+        const client::EditorRecipeCommandTarget& target) const;
+
+    // 목적: 검증된 document 변경을 history/Preview/autosave에 한 번 반영
+    // 입력: recipe: 새 전체 recipe
+    // 출력: no-op 또는 변경 snapshot
+    [[nodiscard]] client::EditorResult applyRecipeChange(const types::DevelopRecipe& recipe);
+
+    // 목적: committed 또는 active draft의 source-fixed document 조회
+    // 입력: 없음
+    // 출력: immutable request copy에 사용할 document
+    [[nodiscard]] const types::LocalMaskDocument& previewLocalMasks() const;
+
+    // 목적: 보정 Preview의 local recipe/draft identity 캡처
+    // 입력: request: params와 geometry가 정해진 request
+    // 출력: source-fixed document와 transient identity 설정
+    void captureMaskPreviewRequest(PreviewRequest& request);
+
+    // 목적: 현재 source와 session의 read context를 필요할 때 새 token으로 캡처
+    // 입력: 없음
+    // 출력: owner-issued immutable context 또는 token 소진 시 unbound 값
+    [[nodiscard]] std::optional<PreviewSourceReadContext> captureSourceReadContext();
+
+    // 목적: 결과가 요청 당시와 현재의 같은 source read context인지 검증
+    // 입력: worker result
+    // 출력: 현재 source/session read에 속하면 true
+    [[nodiscard]] bool isCurrentSourceRead(const PreviewResult& result) const;
+
+    // 목적: 늦은 frame의 local committed/draft identity 검사
+    // 입력: photo: worker가 echo한 immutable identity
+    // 출력: 현재 local content와 정확히 일치하면 true
+    [[nodiscard]] bool isCurrentMaskContent(const PhotoSnapshot& photo) const;
+
+    struct LocalMaskEditState
+    {
+        client::LocalMaskDraftSnapshot snapshot;
+        types::LocalMaskDocument document;
+        types::RightAngleRotation rotation{types::RightAngleRotation::None};
+    };
+
+    QHash<QString, types::DevelopRecipe> m_sessionBaselines;
     QHash<QString, types::DevelopRevision> m_persistedRevisions;
     QTimer m_previewDebounceTimer;
     QTimer m_previewResizeDebounceTimer;
     QTimer m_interactiveThrottleTimer;
+    QTimer m_autoSaveTimer;
     std::optional<types::PhotoId> m_currentCatalogPhotoId;
     QString m_currentCatalogIdentity;
     std::optional<catalog::SourceBindingState> m_currentSourceState;
     types::FileDescriptor m_currentSource;
-    types::DevelopParams m_currentParams;
+    types::DevelopRecipe m_currentRecipe;
+    types::SourceFingerprint m_currentFingerprint;
+    std::optional<PreviewSourceReadContext> m_sourceReadContext;
+    std::uint64_t m_nextSourceReadToken{0};
+    std::optional<client::EditorMaskProjection> m_maskProjection;
+    std::optional<LocalMaskEditState> m_localMaskEdit;
+    std::uint64_t m_nextMaskToken{0};
+    bool m_localMaskProcessingAvailable{false};
     QSize m_previewTargetSize;
     PreviewProgression m_previewProgression{PreviewProgression::Progressive};
     PreviewRenderMode m_previewRenderMode{PreviewRenderMode::Final};
@@ -368,12 +771,37 @@ private:
     QString m_comparisonSourcePath;
     QSize m_comparisonTargetSize;
     bool m_comparisonEnabled{false};
+    types::RequestId m_cropEditingRequestId{0};
+    types::DevelopRevision m_cropEditingCapturedRevision{0};
+    types::PreviewSequence m_cropEditingCapturedSequence{0};
+    QString m_cropEditingSessionKey;
+    QString m_cropEditingSourcePath;
+    QSize m_cropEditingTargetSize;
+    bool m_cropEditingEnabled{false};
+    bool m_editableSourceEnabled{false};
+    types::RequestId m_currentFinalPreviewRequestId{0};
+    QSize m_currentFinalSourceSize;
+    types::RequestId m_detailRequestId{0};
+    types::RequestId m_detailSourceFrameRequestId{0};
+    client::PreviewSourceRegion m_detailRegion;
+    types::DevelopRevision m_detailCapturedRevision{0};
+    types::PreviewSequence m_detailCapturedSequence{0};
+    QString m_detailSessionKey;
+    QString m_detailSourcePath;
+    bool m_detailEnabled{false};
     types::PreviewSequence m_previewSequence{0};
     bool m_editInProgress{false};
     bool m_editPreviewChanged{false};
     bool m_interactivePreviewPending{false};
     bool m_sourceProcessingAllowed{false};
     SourceResolutionCapabilities m_sourceResolution;
+    client::EditorPersistenceMode m_persistenceMode{client::EditorPersistenceMode::ExplicitOnly};
+    client::EditorPersistenceState m_persistenceState{client::EditorPersistenceState::Clean};
+    std::optional<client::ClientError> m_persistenceError;
 };
 
 }  // namespace flexraw::core::orchestration
+
+Q_DECLARE_METATYPE(flexraw::core::client::PreviewCapturedContext)
+Q_DECLARE_METATYPE(flexraw::core::client::PreviewWarning)
+Q_DECLARE_METATYPE(flexraw::core::client::PreviewTerminal)

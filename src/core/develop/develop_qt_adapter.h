@@ -4,6 +4,7 @@
 
 #include "develop_params.h"
 #include "error.h"
+#include "local_exposure_field.h"
 #include "result.h"
 
 namespace flexraw::core::develop
@@ -21,6 +22,14 @@ namespace qt_adapter
 [[nodiscard]] DevelopImageResult apply(const QImage& sourceImage,
                                        const types::DevelopParams& params,
                                        int grantedCpuPermits = 1);
+
+// 목적: Qt source를 canonical sampled local field와 함께 neutral Develop에 전달
+// 입력: caller image/global params, synchronous borrowed field와 CPU grant
+// 출력: source ownership을 유지한 image 또는 기존 CoreError
+[[nodiscard]] DevelopImageResult apply(const QImage& sourceImage,
+                                       const types::DevelopParams& params,
+                                       const LocalExposureGridFieldView& localExposure,
+                                       int grantedCpuPermits);
 
 }  // namespace qt_adapter
 }  // namespace flexraw::core::develop

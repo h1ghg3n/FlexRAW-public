@@ -32,6 +32,7 @@
 #include "qt_worker_profile_settings_adapter.h"
 #include "source_fingerprint.h"
 #include "test_path_identity_service.h"
+#include "test_preset_client.h"
 
 namespace flexraw::ui::mainwindow
 {
@@ -144,8 +145,13 @@ TEST(MainWindowCatalogPaginationTest, FinishesAndPersistsAdjustmentBeforePageNav
     settings::QtWorkerProfileSettingsAdapter workerProfiles(applicationSettings);
     settings::QtExportSettingsAdapter exportDefaults(applicationSettings);
     export_::QtExportClientAdapter exportAdapter(exportOrchestrator, workerProfiles);
-    MainWindow window(
-        catalogEditorFacade, exportAdapter, exportAdapter, exportDefaults, applicationSettings, workerProfiles);
+    MainWindow window(catalogEditorFacade,
+                      ::flexraw::ui::test_support::emptyPresetClient(),
+                      exportAdapter,
+                      exportAdapter,
+                      exportDefaults,
+                      applicationSettings,
+                      workerProfiles);
     QToolButton* previousButton = window.findChild<QToolButton*>(QStringLiteral("catalogPreviousPageButton"));
     QToolButton* nextButton = window.findChild<QToolButton*>(QStringLiteral("catalogNextPageButton"));
     auto* developPanel = window.findChild<editor::DevelopPanel*>();
@@ -226,8 +232,13 @@ TEST(MainWindowCatalogPaginationTest, SelectsExactFolderScopeAndKeepsScopedPageN
     settings::QtWorkerProfileSettingsAdapter workerProfiles(applicationSettings);
     settings::QtExportSettingsAdapter exportDefaults(applicationSettings);
     export_::QtExportClientAdapter exportAdapter(exportOrchestrator, workerProfiles);
-    MainWindow window(
-        catalogEditorFacade, exportAdapter, exportAdapter, exportDefaults, applicationSettings, workerProfiles);
+    MainWindow window(catalogEditorFacade,
+                      ::flexraw::ui::test_support::emptyPresetClient(),
+                      exportAdapter,
+                      exportAdapter,
+                      exportDefaults,
+                      applicationSettings,
+                      workerProfiles);
     QComboBox* scopeCombo = window.findChild<QComboBox*>(QStringLiteral("catalogFolderScopeComboBox"));
     auto* catalogList = window.findChild<catalog::CatalogListWidget*>();
     QToolButton* previousButton = window.findChild<QToolButton*>(QStringLiteral("catalogPreviousPageButton"));
@@ -304,8 +315,13 @@ TEST(MainWindowCatalogPaginationTest, SelectsProjectScopeAndDisablesFolderScope)
     settings::QtWorkerProfileSettingsAdapter workerProfiles(applicationSettings);
     settings::QtExportSettingsAdapter exportDefaults(applicationSettings);
     export_::QtExportClientAdapter exportAdapter(exportOrchestrator, workerProfiles);
-    MainWindow window(
-        catalogEditorFacade, exportAdapter, exportAdapter, exportDefaults, applicationSettings, workerProfiles);
+    MainWindow window(catalogEditorFacade,
+                      ::flexraw::ui::test_support::emptyPresetClient(),
+                      exportAdapter,
+                      exportAdapter,
+                      exportDefaults,
+                      applicationSettings,
+                      workerProfiles);
     QComboBox* folderCombo = window.findChild<QComboBox*>(QStringLiteral("catalogFolderScopeComboBox"));
     QComboBox* projectCombo = window.findChild<QComboBox*>(QStringLiteral("catalogProjectScopeComboBox"));
     auto* catalogList = window.findChild<catalog::CatalogListWidget*>();

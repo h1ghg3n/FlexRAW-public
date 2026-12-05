@@ -30,6 +30,10 @@
 
 #include <gtest/gtest.h>
 
+#include "catalog_database.h"
+#include "catalog_develop_repository.h"
+#include "catalog_photo_repository.h"
+#include "editor_client_projection.h"
 #include "export_dialog.h"
 #include "export_orchestrator.h"
 #include "export_pipeline.h"
@@ -62,6 +66,25 @@ namespace
     state.params.clarity = 0.2F;
     state.sourceProcessingAllowed = true;
     return state;
+}
+
+// 목적: GUI 전달 검증용 source-fixed 전체 recipe 생성
+// 입력: exposureEv: global 노출값
+// 출력: 유효한 basis와 committed mask 하나를 소유한 neutral snapshot
+[[nodiscard]] core::client::ExportRecipeSnapshot makeRecipeSnapshot(float exposureEv)
+{
+    core::client::ExportRecipeSnapshot recipe;
+    recipe.params.exposureEv = exposureEv;
+    core::types::LocalMaskSourceBasis basis;
+    basis.sha256.emplace();
+    basis.width = 32;
+    basis.height = 24;
+    recipe.sourceFixedLocalMasks.sourceBasis = basis;
+    core::types::LocalExposureMask mask;
+    mask.id.bytes.back() = 1;
+    mask.exposureEv = 0.75F;
+    recipe.sourceFixedLocalMasks.masks.push_back(mask);
+    return recipe;
 }
 
 // 목적: Remote export GUI fixture에 shared storage marker 생성
@@ -360,6 +383,7 @@ TEST(ExportDialogTest, SubmitsCurrentEditorStateAndPersistsSuccessfulOptions)
     EXPECT_EQ(sourcePath, recorded->source.path);
     ASSERT_TRUE(recorded->developParams.has_value());
     EXPECT_EQ(editorState.params, *recorded->developParams);
+    EXPECT_FALSE(recorded->recipeOverride.has_value());
     EXPECT_TRUE(recorded->catalogPath.isEmpty());
     EXPECT_EQ(QFileInfo(outputPath).absoluteFilePath(), recorded->outputPath);
     EXPECT_EQ(core::export_::RasterExportFormat::Png, recorded->options.format);
@@ -377,6 +401,121 @@ TEST(ExportDialogTest, SubmitsCurrentEditorStateAndPersistsSuccessfulOptions)
     EXPECT_EQ(recorded->options.maximumDimension, restored.value().rasterOptions.maximumDimension);
     EXPECT_EQ(core::client::ExportOutputColorSpace::DisplayP3, restored.value().rasterOptions.outputColorSpace);
     EXPECT_EQ(recorded->options.includeMetadata, restored.value().rasterOptions.includeMetadata);
+}
+
+TEST(ExportDialogTest, OwnsPendingRecipeWhenEditorAndStoredCatalogRecipeChangeAfterOpen)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const QString sourcePath = QDir(directory.path()).filePath(QStringLiteral("current.arw"));
+    const QString catalogPath = QDir(directory.path()).filePath(QStringLiteral("catalog.db"));
+    const auto opened = core::catalog::CatalogDatabase::open(catalogPath);
+    ASSERT_TRUE(opened.hasValue());
+    core::catalog::CatalogPhotoRepository photos(*opened.value());
+    const auto state = makeEditorState(sourcePath);
+    ASSERT_TRUE(photos.upsert({{state.source, core::types::FileScanStatus::Ready}}).hasValue());
+    const auto photo = photos.findBySourcePath(sourcePath);
+    ASSERT_TRUE(photo.hasValue());
+    ASSERT_TRUE(photo.value().has_value());
+    core::catalog::CatalogDevelopRepository stored(*opened.value());
+    core::types::DevelopRecipe storedRecipe;
+    storedRecipe.params.exposureEv = -1.0F;
+    const auto initialSave = stored.saveRecipeState(photo.value()->id, storedRecipe, 0);
+    ASSERT_TRUE(initialSave.hasValue());
+
+    auto editorSnapshot = core::orchestration::toClientEditorSnapshot(state, false);
+    editorSnapshot.sourceFixedLocalMasks = makeRecipeSnapshot(0.0F).sourceFixedLocalMasks;
+    editorSnapshot.dirty = true;
+    editorSnapshot.persistenceState = core::client::EditorPersistenceState::Pending;
+    const core::client::ExportRecipeSnapshot expected{editorSnapshot.params, editorSnapshot.sourceFixedLocalMasks};
+    QVector<ExportDialogSource> sources{{state.source, catalogPath, state.params, false, expected}};
+    QSettings settings(QDir(directory.path()).filePath(QStringLiteral("settings.ini")), QSettings::IniFormat);
+    auto pipeline = std::make_unique<RecordingExportPipeline>();
+    auto* const probe = pipeline.get();
+    core::orchestration::ExportOrchestrator orchestrator(std::move(pipeline));
+    settings::QtWorkerProfileSettingsAdapter profiles(settings);
+    settings::QtExportSettingsAdapter defaults(settings);
+    QtExportClientAdapter adapter(orchestrator, profiles);
+    ExportDialog dialog(adapter, adapter, sources, profiles, defaults);
+
+    editorSnapshot.params.exposureEv = 3.0F;
+    editorSnapshot.sourceFixedLocalMasks = {};
+    sources.front().recipeOverride = core::client::ExportRecipeSnapshot{editorSnapshot.params, {}};
+    storedRecipe.params.exposureEv = -2.0F;
+    const auto changedSave = stored.saveRecipeState(photo.value()->id, storedRecipe, initialSave.value().revision);
+    ASSERT_TRUE(changedSave.hasValue());
+    auto* const output = dialog.findChild<QLineEdit*>(QStringLiteral("exportOutputPathEdit"));
+    auto* const button = dialog.findChild<QPushButton*>(QStringLiteral("exportStartButton"));
+    auto* const status = dialog.findChild<QLabel*>(QStringLiteral("exportStatusLabel"));
+    ASSERT_NE(nullptr, output);
+    ASSERT_NE(nullptr, button);
+    ASSERT_NE(nullptr, status);
+    output->setText(QDir(directory.path()).filePath(QStringLiteral("result.jpg")));
+    button->click();
+    ASSERT_TRUE(waitForCondition([&] { return status->text().contains(QStringLiteral("completed")); }));
+
+    const auto request = probe->request();
+    ASSERT_TRUE(request.has_value());
+    EXPECT_EQ(catalogPath, request->catalogPath);
+    EXPECT_FALSE(request->developParams.has_value());
+    ASSERT_TRUE(request->recipeOverride.has_value());
+    EXPECT_EQ(state.params, request->recipeOverride->params);
+    EXPECT_EQ(expected.sourceFixedLocalMasks, request->recipeOverride->localMasks);
+    const auto afterExport = stored.loadRecipeState(photo.value()->id);
+    ASSERT_TRUE(afterExport.hasValue());
+    ASSERT_TRUE(afterExport.value().has_value());
+    EXPECT_EQ(changedSave.value().revision, afterExport.value()->revision);
+    EXPECT_EQ(-2.0F, afterExport.value()->recipe.params.exposureEv);
+    EXPECT_TRUE(afterExport.value()->recipe.localMasks.masks.empty());
+}
+
+TEST(ExportDialogTest, ItemListForwardsWholeRecipeExplicitClearAndAbsentWithoutGlobalConflict)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const QString catalogPath = QDir(directory.path()).filePath(QStringLiteral("catalog.db"));
+    const auto first = makeEditorState(QDir(directory.path()).filePath(QStringLiteral("first.arw")));
+    const auto second = makeEditorState(QDir(directory.path()).filePath(QStringLiteral("second.arw")));
+    const auto third = makeEditorState(QDir(directory.path()).filePath(QStringLiteral("third.arw")));
+    const auto nonempty = makeRecipeSnapshot(1.5F);
+    const core::client::ExportRecipeSnapshot empty{makeRecipeSnapshot(-0.5F).params, {}};
+    QVector<ExportDialogSource> sources{
+        {first.source, catalogPath, first.params, false, nonempty},
+        {second.source, catalogPath, second.params, false, empty},
+        {third.source, catalogPath, {}, false, {}},
+    };
+    QSettings settings(QDir(directory.path()).filePath(QStringLiteral("settings.ini")), QSettings::IniFormat);
+    auto pipeline = std::make_unique<RecordingItemListPipeline>();
+    auto* const probe = pipeline.get();
+    core::orchestration::ExportOrchestrator orchestrator(std::move(pipeline));
+    settings::QtWorkerProfileSettingsAdapter profiles(settings);
+    settings::QtExportSettingsAdapter defaults(settings);
+    QtExportClientAdapter adapter(orchestrator, profiles);
+    ExportDialog dialog(adapter, adapter, std::move(sources), profiles, defaults);
+    auto* const button = dialog.findChild<QPushButton*>(QStringLiteral("exportStartButton"));
+    auto* const status = dialog.findChild<QLabel*>(QStringLiteral("exportStatusLabel"));
+    ASSERT_NE(nullptr, button);
+    ASSERT_NE(nullptr, status);
+    button->click();
+    ASSERT_TRUE(waitForCondition([&] { return status->text().contains(QStringLiteral("completed")); }));
+    auto requests = probe->requests();
+    ASSERT_EQ(3, requests.size());
+    std::sort(requests.begin(), requests.end(), [](const auto& left, const auto& right) {
+        return left.source.path < right.source.path;
+    });
+
+    for (const auto& request : requests)
+    {
+        EXPECT_EQ(catalogPath, request.catalogPath);
+        EXPECT_FALSE(request.developParams.has_value());
+    }
+    ASSERT_TRUE(requests.at(0).recipeOverride.has_value());
+    EXPECT_FLOAT_EQ(1.5F, requests.at(0).recipeOverride->params.exposureEv);
+    EXPECT_EQ(nonempty.sourceFixedLocalMasks, requests.at(0).recipeOverride->localMasks);
+    ASSERT_TRUE(requests.at(1).recipeOverride.has_value());
+    EXPECT_FLOAT_EQ(-0.5F, requests.at(1).recipeOverride->params.exposureEv);
+    EXPECT_TRUE(requests.at(1).recipeOverride->localMasks.masks.empty());
+    EXPECT_FALSE(requests.at(2).recipeOverride.has_value());
 }
 
 TEST(ExportDialogTest, ShowsSelectedPhotosAsOutputRowsAndSubmitsOneItemList)

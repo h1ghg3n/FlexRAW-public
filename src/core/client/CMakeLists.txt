@@ -23,11 +23,20 @@ target_sources(flexraw_core_client PRIVATE
     display_frame.cpp
     display_frame.h
     editor_client.h
+    editor_content_revision.h
+    editor_recipe_client.h
+    editor_recipe_types.h
     editor_event_client.h
     export_client.h
     export_defaults_client.h
     folder_import_client.h
+    preview_hard_clipping_map.cpp
+    preview_hard_clipping_map.h
     preview_presentation_client.h
+    preview_frame_context.h
+    preset_client.h
+    runtime_resource_settings_client.cpp
+    runtime_resource_settings_client.h
     source_resolution_client.h
     worker_health_client.h
     worker_profile_client.h

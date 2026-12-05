@@ -23,10 +23,10 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QProgressBar>
+#include <QScrollArea>
 #include <QSettings>
 #include <QShowEvent>
 #include <QSignalBlocker>
-#include <QSplitter>
 #include <QStackedWidget>
 #include <QStatusBar>
 #include <QStyle>
@@ -42,12 +42,18 @@
 #include "console_mode_widget.h"
 #include "develop_panel.h"
 #include "display_frame_qt_adapter.h"
+#include "edge_drawer_workspace.h"
 #include "editor_client_projection.h"
 #include "editor_settings.h"
 #include "export_dialog.h"
 #include "export_source_projection.h"
+#include "local_mask_controller.h"
+#include "local_mask_overlay.h"
+#include "local_mask_panel.h"
 #include "log.h"
 #include "photo_identity.h"
+#include "preset_panel.h"
+#include "preview_camera_projection.h"
 #include "preview_widget.h"
 #include "qt_activity_adapter.h"
 #include "qt_preview_presentation_event_adapter.h"
@@ -61,6 +67,81 @@ namespace flexraw::ui::mainwindow
 namespace
 {
 constexpr int ActivityHideDelayMs = 700;
+
+// 목적: exact child와 legacy detail의 중복 identity field가 일치하는지 검사
+// 입력: child: 받은 detail, snapshot: 해당 stream state, editor: 현재 Editor
+// 출력: exact/legacy 각각의 identity 조건이 맞으면 true
+bool validDetailIdentity(const core::client::PreviewDetailFrameSnapshot& child,
+                         const core::client::PreviewPresentationSnapshot& snapshot,
+                         const core::client::EditorSnapshot& editor)
+{
+    if (child.requestId.value == 0 || child.photoId != editor.photoId ||
+        child.capturedDevelopRevision != editor.developRevision ||
+        (!child.exactParent && child.capturedPreviewSequence != snapshot.previewSequence))
+    {
+        return false;
+    }
+    const auto& context = child.capturedContext;
+    if (context &&
+        (context->role != core::client::PreviewFrameRole::Detail || context->requestId != child.requestId ||
+         context->photoId != child.photoId || context->contentRevision.develop != child.capturedDevelopRevision ||
+         context->previewSequence != child.capturedPreviewSequence))
+    {
+        return false;
+    }
+    return !child.exactParent ||
+           (context && child.frameProjection && child.requestId != child.exactParent->context.requestId);
+}
+
+// 목적: Before의 present descriptor를 legacy absent로 낮추지 않고 검사
+// 입력: frame: 기본 recipe frame, source: 현재 source token
+// 출력: captured global revision을 현재 global과 혼동하지 않은 validity
+bool validComparisonProjection(const core::client::PreviewComparisonFrameSnapshot& frame,
+                               core::client::PreviewSourceBindingToken source)
+{
+    if (frame.frameProjection && (!editor::isDisplayableProjection(*frame.frameProjection) || !frame.capturedContext))
+    {
+        return false;
+    }
+    const auto& context = frame.capturedContext;
+    return !context ||
+           (context->role == core::client::PreviewFrameRole::Before && context->requestId == frame.requestId &&
+            context->photoId == frame.photoId && context->sourceBindingToken == source &&
+            context->contentRevision.develop == frame.capturedDevelopRevision);
+}
+
+// 목적: 받은 frame identity를 현재 Editor source/content/draft와 대조
+// 입력: context: optional captured identity, editor: 현재 state, source: event source token
+// 출력: legacy absent이거나 현재 identity 전체가 같으면 true
+bool matchesPreviewContent(const std::optional<core::client::PreviewCapturedContext>& context,
+                           const core::client::EditorSnapshot& editor,
+                           core::client::PreviewSourceBindingToken source)
+{
+    const auto draft = editor.localMaskDraft && !editor.localMaskDraft->invalidated
+                           ? std::optional{core::client::PreviewDraftIdentity{editor.localMaskDraft->sessionId,
+                                                                              editor.localMaskDraft->draftRevision}}
+                           : std::nullopt;
+    return !context || (context->photoId == editor.photoId && context->sourceBindingToken == source &&
+                        context->contentRevision == editor.contentRevision && context->draftIdentity == draft);
+}
+
+// 목적: accepted Final의 받은 descriptor만으로 GUI exact parent를 보관
+// 입력: context/projection: frame metadata, role/requestId: 해당 public slot identity
+// 출력: 유효한 parent 또는 exact 지원 없음
+std::optional<core::client::PreviewExactDetailParent> displayDetailParent(
+    const std::optional<core::client::PreviewCapturedContext>& context,
+    const std::optional<core::client::PreviewFrameProjection>& projection,
+    core::client::PreviewFrameRole role,
+    core::client::PreviewRequestId requestId)
+{
+    if (!context || !projection || context->role != role || context->requestId != requestId ||
+        !editor::isDisplayableProjection(*projection))
+    {
+        return std::nullopt;
+    }
+    const core::client::PreviewExactDetailParent parent{*context, *projection};
+    return core::client::isValidPreviewExactDetailParent(parent) ? std::optional{parent} : std::nullopt;
+}
 
 // 목적: UTF-8 client string을 Qt presentation 문자열로 변환
 // 입력: value: byte length가 명시된 UTF-8 string
@@ -105,7 +186,7 @@ constexpr int ActivityHideDelayMs = 700;
 }
 
 // 목적: 현재 MainWindow scope를 Qt-free bounded page request로 조립
-// 입력: folderPath: optional exact Folder, projectId: optional Project identity, inclusionFilter/cullingFilter: 조회 범위
+// 입력: folderPath/projectId: 배타적 optional scope, inclusionFilter/cullingFilter: 조회 filter
 // 출력: 두 scope가 배타적이고 filter가 고정된 첫 page request
 [[nodiscard]] core::client::CatalogPhotoPageRequest makePhotoPageRequest(
     const std::optional<QString>& folderPath,
@@ -242,11 +323,12 @@ void syncPreviewViewport(core::client::IPreviewPresentationClient& previewClient
 }  // namespace
 
 // 목적: Flexraw 첫 catalog-to-preview window를 editor session adapter로 초기화
-// 입력: catalogEditorFacade: GUI와 Folder lifecycle boundary,
+// 입력: catalogEditorFacade: GUI와 Folder lifecycle boundary, presetClient: Catalog preset use case,
 //       Export command/event/default contract, applicationSettings/profile client, optional Worker health와
 //       Catalog startup notice/settings capability, parent: Qt 부모 widget
 // 출력: 초기화된 MainWindow 객체
 MainWindow::MainWindow(facade::CatalogEditorFacade& catalogEditorFacade,
+                       core::client::IPresetClient& presetClient,
                        core::client::IExportClient& exportClient,
                        core::client::IExportEventSource& exportEventSource,
                        core::client::IExportDefaultsClient& exportDefaultsClient,
@@ -258,15 +340,20 @@ MainWindow::MainWindow(facade::CatalogEditorFacade& catalogEditorFacade,
                        core::client::ICatalogStartupSettingsClient* const catalogStartupSettingsClient,
                        platform::IDisplayProfileService* const displayProfileService,
                        facade::DisplayTargetResolver displayTargetResolver,
-                       QWidget* parent)
+                       QWidget* parent,
+                       core::client::IPreviewPresentationEventSource* previewEventSource,
+                       core::client::IEditorRecipeClient* editorRecipeClient,
+                       core::client::IPreviewEditableSourceClient* previewEditableSourceClient,
+                       core::client::IRuntimeResourceSettingsClient* resourceSettingsClient)
     : QMainWindow(parent),
       m_catalogWidget(new catalog::CatalogListWidget(this)),
+      m_presetPanel(new editor::PresetPanel(this)),
       m_developPanel(new editor::DevelopPanel(this)),
       m_sourceResolutionWidget(new catalog::SourceResolutionWidget(this)),
       m_previewWidget(new editor::PreviewWidget(this)),
       m_displayPresentationAdapter(std::make_unique<facade::QtDisplayPresentationAdapter>(
           displayProfileService, std::move(displayTargetResolver))),
-      m_consoleWidget(new cli::ConsoleModeWidget(
+      m_consoleWidget(new console::ConsoleModeWidget(
           catalogEditorFacade, catalogEditorFacade, exportClient, exportEventSource, exportDefaultsClient, this)),
       m_catalogPhotoClient(&catalogEditorFacade),
       m_catalogCullingClient(&catalogEditorFacade),
@@ -275,6 +362,9 @@ MainWindow::MainWindow(facade::CatalogEditorFacade& catalogEditorFacade,
       m_catalogFolderClient(&catalogEditorFacade),
       m_catalogSessionClient(&catalogEditorFacade),
       m_editorClient(&catalogEditorFacade),
+      m_editorRecipeClient(editorRecipeClient),
+      m_previewEditableSourceClient(previewEditableSourceClient),
+      m_resourceSettingsClient(resourceSettingsClient),
       m_editorStateEventSource(&catalogEditorFacade),
       m_folderImportClient(&catalogEditorFacade),
       m_folderImportEventSource(&catalogEditorFacade),
@@ -282,11 +372,14 @@ MainWindow::MainWindow(facade::CatalogEditorFacade& catalogEditorFacade,
       m_catalogThumbnailEventSource(&catalogEditorFacade),
       m_previewPresentationClient(&catalogEditorFacade),
       m_previewComparisonClient(&catalogEditorFacade),
-      m_previewPresentationEventSource(&catalogEditorFacade),
+      m_previewCropEditingClient(&catalogEditorFacade),
+      m_previewDetailClient(&catalogEditorFacade),
+      m_previewPresentationEventSource(previewEventSource ? previewEventSource : &catalogEditorFacade),
       m_sourceResolutionClient(&catalogEditorFacade),
       m_sourceResolutionEventSource(&catalogEditorFacade),
+      m_presetClient(&presetClient),
       m_activityAdapter(new QtActivityAdapter(catalogEditorFacade,
-                                              catalogEditorFacade,
+                                              *m_previewPresentationEventSource,
                                               catalogEditorFacade,
                                               catalogEditorFacade,
                                               catalogEditorFacade,
@@ -304,8 +397,8 @@ MainWindow::MainWindow(facade::CatalogEditorFacade& catalogEditorFacade,
 {
     setWindowTitle(tr("Flexraw"));
     resize(1200, 800);
-    m_developPanel->setAdjustmentControlStyle(
-        settings::EditorSettings(*m_applicationSettings).loadAdjustmentControlStyle());
+    const settings::EditorSettings editorSettings(*m_applicationSettings);
+    m_developPanel->setAdjustmentControlStyle(editorSettings.loadAdjustmentControlStyle());
 
     QMenu* fileMenu = menuBar()->addMenu(tr("&File"));
     m_newCatalogAction = fileMenu->addAction(tr("New Catalog..."));
@@ -324,6 +417,7 @@ MainWindow::MainWindow(facade::CatalogEditorFacade& catalogEditorFacade,
     m_openFolderAction->setEnabled(m_catalogSessionClient->catalogSnapshot().isOpen);
     connect(m_openFolderAction, &QAction::triggered, this, &MainWindow::openFolder);
     m_saveDevelopAction = fileMenu->addAction(tr("Save Develop Settings"));
+    m_saveDevelopAction->setObjectName(QStringLiteral("saveDevelopAction"));
     m_saveDevelopAction->setShortcut(QKeySequence::Save);
     connect(m_saveDevelopAction, &QAction::triggered, this, &MainWindow::saveCurrentPhoto);
     m_exportAction = fileMenu->addAction(style()->standardIcon(QStyle::SP_DialogSaveButton), tr("Export..."));
@@ -336,10 +430,13 @@ MainWindow::MainWindow(facade::CatalogEditorFacade& catalogEditorFacade,
     m_consoleModeAction->setShortcut(QKeySequence::fromString(QStringLiteral("Ctrl+Alt+C")));
     connect(m_consoleModeAction, &QAction::toggled, this, &MainWindow::setConsoleMode);
     QMenu* editMenu = menuBar()->addMenu(tr("&Edit"));
+    editMenu->setObjectName(QStringLiteral("editMenu"));
     m_undoDevelopAction = editMenu->addAction(tr("Undo"));
+    m_undoDevelopAction->setObjectName(QStringLiteral("undoDevelopAction"));
     m_undoDevelopAction->setShortcut(QKeySequence::Undo);
     connect(m_undoDevelopAction, &QAction::triggered, this, &MainWindow::undoDevelopAdjustment);
     m_redoDevelopAction = editMenu->addAction(tr("Redo"));
+    m_redoDevelopAction->setObjectName(QStringLiteral("redoDevelopAction"));
     m_redoDevelopAction->setShortcut(QKeySequence::Redo);
     connect(m_redoDevelopAction, &QAction::triggered, this, &MainWindow::redoDevelopAdjustment);
     editMenu->addSeparator();
@@ -384,13 +481,14 @@ MainWindow::MainWindow(facade::CatalogEditorFacade& catalogEditorFacade,
     fitPreviewAction->setObjectName(QStringLiteral("fitPreviewAction"));
     fitPreviewAction->setShortcut(QKeySequence::fromString(QStringLiteral("Ctrl+0")));
     connect(fitPreviewAction, &QAction::triggered, m_previewWidget, &editor::PreviewWidget::fitToWindow);
-    QAction* previewPixelsAction = viewMenu->addAction(tr("Preview Pixels at 100%"));
-    previewPixelsAction->setObjectName(QStringLiteral("previewPixelsAction"));
-    previewPixelsAction->setShortcut(QKeySequence::fromString(QStringLiteral("Ctrl+1")));
-    connect(previewPixelsAction,
+    m_sourcePixelsAction = viewMenu->addAction(tr("Source Pixels at 100%"));
+    m_sourcePixelsAction->setObjectName(QStringLiteral("previewPixelsAction"));
+    m_sourcePixelsAction->setShortcut(QKeySequence::fromString(QStringLiteral("Ctrl+1")));
+    m_sourcePixelsAction->setEnabled(false);
+    connect(m_sourcePixelsAction,
             &QAction::triggered,
             m_previewWidget,
-            &editor::PreviewWidget::showPreviewPixelsAt100Percent);
+            &editor::PreviewWidget::showSourcePixelsAt100Percent);
     viewMenu->addSeparator();
     QAction* zoomInAction = viewMenu->addAction(tr("Zoom In"));
     zoomInAction->setObjectName(QStringLiteral("zoomPreviewInAction"));
@@ -400,6 +498,41 @@ MainWindow::MainWindow(facade::CatalogEditorFacade& catalogEditorFacade,
     zoomOutAction->setObjectName(QStringLiteral("zoomPreviewOutAction"));
     zoomOutAction->setShortcuts(QKeySequence::keyBindings(QKeySequence::ZoomOut));
     connect(zoomOutAction, &QAction::triggered, m_previewWidget, &editor::PreviewWidget::zoomOut);
+    viewMenu->addSeparator();
+    m_hardClippingOverlayAction = viewMenu->addAction(tr("Show Hard Clipping Overlay"));
+    m_hardClippingOverlayAction->setObjectName(QStringLiteral("hardClippingOverlayAction"));
+    m_hardClippingOverlayAction->setCheckable(true);
+    m_hardClippingOverlayAction->setShortcut(QKeySequence(Qt::Key_J));
+    m_hardClippingOverlayAction->setStatusTip(tr("Show hard shadow pixels in blue and hard highlight pixels in red."));
+    connect(m_hardClippingOverlayAction,
+            &QAction::toggled,
+            m_previewWidget,
+            &editor::PreviewWidget::setHardClippingOverlayEnabled);
+    viewMenu->addSeparator();
+    m_distractionFreeAction = viewMenu->addAction(tr("Distraction-Free Workspace"));
+    m_distractionFreeAction->setObjectName(QStringLiteral("distractionFreeWorkspaceAction"));
+    m_distractionFreeAction->setCheckable(true);
+    viewMenu->addSeparator();
+    m_cropAction = viewMenu->addAction(tr("Crop"));
+    m_cropAction->setObjectName(QStringLiteral("cropPreviewAction"));
+    m_cropAction->setCheckable(true);
+    connect(m_cropAction, &QAction::toggled, this, &MainWindow::setCropEditingEnabled);
+    m_resetCropAction = viewMenu->addAction(tr("Reset Crop"));
+    m_resetCropAction->setObjectName(QStringLiteral("resetCropAction"));
+    connect(m_resetCropAction, &QAction::triggered, this, &MainWindow::resetCrop);
+    viewMenu->addSeparator();
+    m_rotateCounterclockwiseAction = viewMenu->addAction(tr("Rotate Counterclockwise 90°"));
+    m_rotateCounterclockwiseAction->setObjectName(QStringLiteral("rotateCounterclockwiseAction"));
+    m_rotateCounterclockwiseAction->setShortcut(QKeySequence::fromString(QStringLiteral("Ctrl+[")));
+    connect(m_rotateCounterclockwiseAction, &QAction::triggered, this, [this] {
+        rotateCurrentPhoto(core::types::RightAngleRotation::CounterClockwise90);
+    });
+    m_rotateClockwiseAction = viewMenu->addAction(tr("Rotate Clockwise 90°"));
+    m_rotateClockwiseAction->setObjectName(QStringLiteral("rotateClockwiseAction"));
+    m_rotateClockwiseAction->setShortcut(QKeySequence::fromString(QStringLiteral("Ctrl+]")));
+    connect(m_rotateClockwiseAction, &QAction::triggered, this, [this] {
+        rotateCurrentPhoto(core::types::RightAngleRotation::Clockwise90);
+    });
     viewMenu->addSeparator();
     m_beforePreviewAction = viewMenu->addAction(tr("Before (Default Develop)"));
     m_beforePreviewAction->setObjectName(QStringLiteral("beforePreviewAction"));
@@ -414,12 +547,8 @@ MainWindow::MainWindow(facade::CatalogEditorFacade& catalogEditorFacade,
         setPreviewComparisonMode(true, enabled);
     });
 
-    auto* splitter = new QSplitter(this);
-    splitter->setObjectName(QStringLiteral("workspaceSplitter"));
-    splitter->setHandleWidth(5);
-    splitter->setStyleSheet(
-        QStringLiteral("QSplitter#workspaceSplitter::handle:horizontal { background: palette(mid); margin: 0 2px; }"));
-    auto* catalogSurface = new QWidget(splitter);
+    auto* catalogSurface = new QWidget(this);
+    catalogSurface->setObjectName(QStringLiteral("catalogSurface"));
     auto* catalogLayout = new QVBoxLayout(catalogSurface);
     catalogLayout->setContentsMargins(0, 0, 0, 0);
     catalogLayout->setSpacing(0);
@@ -462,10 +591,10 @@ MainWindow::MainWindow(facade::CatalogEditorFacade& catalogEditorFacade,
     m_catalogInclusionFilterComboBox = new QComboBox(catalogSurface);
     m_catalogInclusionFilterComboBox->setObjectName(QStringLiteral("catalogInclusionFilterComboBox"));
     m_catalogInclusionFilterComboBox->setToolTip(tr("Catalog inclusion view"));
-    m_catalogInclusionFilterComboBox->addItem(
-        tr("Included Photos"), static_cast<int>(core::client::CatalogInclusionFilter::IncludedOnly));
-    m_catalogInclusionFilterComboBox->addItem(
-        tr("Excluded Photos"), static_cast<int>(core::client::CatalogInclusionFilter::ExcludedOnly));
+    m_catalogInclusionFilterComboBox->addItem(tr("Included Photos"),
+                                              static_cast<int>(core::client::CatalogInclusionFilter::IncludedOnly));
+    m_catalogInclusionFilterComboBox->addItem(tr("Excluded Photos"),
+                                              static_cast<int>(core::client::CatalogInclusionFilter::ExcludedOnly));
     m_catalogInclusionFilterComboBox->setEnabled(false);
     catalogLayout->addWidget(m_catalogInclusionFilterComboBox);
     m_catalogCullingFilterComboBox = new QComboBox(catalogSurface);
@@ -497,20 +626,64 @@ MainWindow::MainWindow(facade::CatalogEditorFacade& catalogEditorFacade,
     m_nextCatalogPageButton->setEnabled(false);
     catalogNavigationLayout->addWidget(m_nextCatalogPageButton);
     catalogLayout->addLayout(catalogNavigationLayout);
-    auto* editorSurface = new QWidget(splitter);
+    auto* editorSurface = new QWidget(this);
+    editorSurface->setObjectName(QStringLiteral("editorSurface"));
     auto* editorLayout = new QVBoxLayout(editorSurface);
     editorLayout->setContentsMargins(0, 0, 0, 0);
     editorLayout->setSpacing(0);
     editorLayout->addWidget(m_sourceResolutionWidget);
+    m_cropControlsWidget = new QWidget(editorSurface);
+    m_cropControlsWidget->setObjectName(QStringLiteral("cropContextStrip"));
+    auto* cropControlsLayout = new QHBoxLayout(m_cropControlsWidget);
+    cropControlsLayout->setContentsMargins(8, 4, 8, 4);
+    cropControlsLayout->addWidget(new QLabel(tr("Crop"), m_cropControlsWidget));
+    cropControlsLayout->addStretch();
+    auto* resetCropButton = new QToolButton(m_cropControlsWidget);
+    resetCropButton->setDefaultAction(m_resetCropAction);
+    cropControlsLayout->addWidget(resetCropButton);
+    m_applyCropButton = new QToolButton(m_cropControlsWidget);
+    m_applyCropButton->setObjectName(QStringLiteral("applyCropButton"));
+    m_applyCropButton->setText(tr("Apply"));
+    m_applyCropButton->setEnabled(false);
+    cropControlsLayout->addWidget(m_applyCropButton);
+    m_cropControlsWidget->setVisible(false);
     editorLayout->addWidget(m_previewWidget, 1);
-    splitter->addWidget(catalogSurface);
-    splitter->addWidget(editorSurface);
-    splitter->addWidget(m_developPanel);
-    splitter->setStretchFactor(0, 0);
-    splitter->setStretchFactor(1, 1);
-    splitter->setStretchFactor(2, 0);
-    splitter->setSizes({280, 920, 280});
-    m_contentStack->addWidget(splitter);
+    auto* adjustmentsSurface = new QWidget(this);
+    adjustmentsSurface->setObjectName(QStringLiteral("adjustmentsSurface"));
+    auto* adjustmentsLayout = new QVBoxLayout(adjustmentsSurface);
+    adjustmentsLayout->setContentsMargins(0, 0, 0, 0);
+    adjustmentsLayout->setSpacing(0);
+    m_developPanel->setPresetPanel(m_presetPanel);
+    adjustmentsLayout->addWidget(m_developPanel, 1);
+    if (m_editorRecipeClient && m_previewEditableSourceClient)
+    {
+        m_localMaskPanel = new editor::LocalMaskPanel(adjustmentsSurface);
+        auto* scroll = new QScrollArea(adjustmentsSurface);
+        scroll->setObjectName(QStringLiteral("localMaskScrollArea"));
+        scroll->setWidgetResizable(true);
+        scroll->setMaximumHeight(360);
+        scroll->setWidget(m_localMaskPanel);
+        scroll->setVisible(false);
+        m_localMaskContainer = scroll;
+        adjustmentsLayout->addWidget(scroll);
+        m_histogramContextLabel = new QLabel(tr("Histogram: output crop"), adjustmentsSurface);
+        m_histogramContextLabel->setObjectName(QStringLiteral("histogramContextLabel"));
+        adjustmentsLayout->insertWidget(0, m_histogramContextLabel);
+    }
+    m_workspace = new EdgeDrawerWorkspace(catalogSurface,
+                                          editorSurface,
+                                          adjustmentsSurface,
+                                          editorSettings.loadWorkspaceLayoutMode(),
+                                          m_previewWidget,
+                                          editorSettings.loadReduceMotionAndEffects(),
+                                          m_contentStack);
+    m_workspace->setCropContextStrip(m_cropControlsWidget);
+    m_workspace->restoreDrawerState(editorSettings.loadDrawerWorkspaceState());
+    connect(m_workspace, &EdgeDrawerWorkspace::drawerStateChanged, this, [this] {
+        settings::EditorSettings(*m_applicationSettings).saveDrawerWorkspaceState(m_workspace->drawerState());
+    });
+    connect(m_distractionFreeAction, &QAction::toggled, m_workspace, &EdgeDrawerWorkspace::setDistractionFree);
+    m_contentStack->addWidget(m_workspace);
     m_contentStack->addWidget(m_consoleWidget);
     setCentralWidget(m_contentStack);
     initializeActivityStatus();
@@ -570,13 +743,21 @@ MainWindow::MainWindow(facade::CatalogEditorFacade& catalogEditorFacade,
     connect(m_developPanel, &editor::DevelopPanel::paramsChanged, this, &MainWindow::applyDevelopParams);
     connect(m_developPanel, &editor::DevelopPanel::adjustmentStarted, this, &MainWindow::beginDevelopAdjustment);
     connect(m_developPanel, &editor::DevelopPanel::adjustmentFinished, this, &MainWindow::finishDevelopAdjustment);
+    connect(m_presetPanel, &editor::PresetPanel::saveRequested, this, &MainWindow::saveCurrentPreset);
+    connect(m_presetPanel, &editor::PresetPanel::applyRequested, this, &MainWindow::applyPreset);
+    connect(m_presetPanel, &editor::PresetPanel::removeRequested, this, &MainWindow::removePreset);
     connect(m_previewWidget, &editor::PreviewWidget::viewportSizeChanged, this, [this](const QSize& size) {
         syncPreviewViewport(*m_previewPresentationClient, size);
     });
+    connect(m_applyCropButton, &QToolButton::clicked, this, &MainWindow::applyCropEditing);
+    connect(m_previewWidget, &editor::PreviewWidget::cropApplyRequested, this, &MainWindow::applyCropEditing);
+    connect(m_previewWidget, &editor::PreviewWidget::cropEditingCancelled, this, &MainWindow::cancelCropEditing);
+    connect(m_previewWidget, &editor::PreviewWidget::sourceDetailRequested, this, &MainWindow::requestPreviewDetail);
+    connect(m_previewWidget, &editor::PreviewWidget::sourceDetailCleared, this, &MainWindow::clearPreviewDetail);
+    initializeLocalMasks();
     const core::client::EditorStateSubscriptionResult editorStateSubscription =
-        m_editorStateEventSource->subscribeToEditorState([this](const core::client::EditorStateEvent& event) {
-            updateEditorStateUi(core::orchestration::fromClientEditorSnapshot(event.snapshot));
-        });
+        m_editorStateEventSource->subscribeToEditorState(
+            [this](const core::client::EditorStateEvent& event) { presentEditorSnapshot(event.snapshot); });
     if (editorStateSubscription.hasValue())
     {
         m_editorStateSubscription = editorStateSubscription.value();
@@ -585,7 +766,11 @@ MainWindow::MainWindow(facade::CatalogEditorFacade& catalogEditorFacade,
     {
         LOG_ERROR(
             "app", "Unable to subscribe to Editor state events: {}", editorStateSubscription.error().technicalMessage);
-        updateEditorStateUi(currentEditorState(*m_editorClient));
+        const core::client::EditorSnapshot snapshot = m_editorClient->editorSnapshot();
+        m_presetPanel->setEditorAvailable(snapshot.hasSelection && snapshot.sourceProcessingAllowed &&
+                                          !snapshot.adjustmentActive);
+        updateEditorPersistenceUi(snapshot);
+        updateEditorStateUi(core::orchestration::fromClientEditorSnapshot(snapshot));
     }
     connect(m_sourceResolutionWidget,
             &catalog::SourceResolutionWidget::acceptReplacementRequested,
@@ -599,14 +784,17 @@ MainWindow::MainWindow(facade::CatalogEditorFacade& catalogEditorFacade,
             &catalog::SourceResolutionWidget::relinkSourceRequested,
             this,
             &MainWindow::relinkSource);
-    connect(m_consoleWidget, &cli::ConsoleModeWidget::exitRequested, this, [this] {
+    connect(m_consoleWidget, &console::ConsoleModeWidget::exitRequested, this, [this] {
         m_consoleModeAction->setChecked(false);
     });
-    m_developPanel->setEnabled(false);
+    m_developPanel->setAdjustmentControlsEnabled(false);
     updateEditorActions();
-    if (m_catalogSessionClient->catalogSnapshot().isOpen)
+    const bool catalogOpen = m_catalogSessionClient->catalogSnapshot().isOpen;
+    m_presetPanel->setCatalogAvailable(catalogOpen);
+    if (catalogOpen)
     {
         (void)refreshCatalogPhotos();
+        (void)refreshPresets();
     }
     else
     {
@@ -614,6 +802,212 @@ MainWindow::MainWindow(facade::CatalogEditorFacade& catalogEditorFacade,
         statusBar()->showMessage(tr("Ready."));
     }
     QTimer::singleShot(0, this, &MainWindow::presentCatalogStartupNotice);
+}
+
+// 목적: borrowed widget과 display cache보다 먼저 Mask controller 정리
+// 입력: 없음
+// 출력: subscription과 자신의 attachment 해제 후 window 정리
+MainWindow::~MainWindow()
+{
+    m_localMaskController.reset();
+}
+
+// 목적: 같은 Editor의 optional Mask ports를 기존 window view에 연결
+// 입력: 없음
+// 출력: GUI-owned controller와 공개 action, ICC presentation 연결
+void MainWindow::initializeLocalMasks()
+{
+    if (!m_localMaskPanel)
+        return;
+    m_localMaskPanel->setObjectName(QStringLiteral("localMaskPanel"));
+    m_localMaskOverlay = new editor::LocalMaskOverlay(*m_previewWidget);
+    m_localMaskOverlay->hide();
+    m_localMaskController = std::make_unique<editor::LocalMaskController>(*m_editorClient,
+                                                                          *m_editorStateEventSource,
+                                                                          *m_previewPresentationEventSource,
+                                                                          *m_localMaskPanel,
+                                                                          *m_localMaskOverlay,
+                                                                          *m_previewWidget,
+                                                                          m_editorRecipeClient,
+                                                                          m_previewEditableSourceClient,
+                                                                          m_previewDetailClient,
+                                                                          nullptr,
+                                                                          this);
+    m_localMaskController->setObjectName(QStringLiteral("localMaskController"));
+    m_localMaskController->setHostManagedEntry(true);
+    m_localMaskAction = new QAction(tr("Local masks"), this);
+    m_localMaskAction->setObjectName(QStringLiteral("localMaskAction"));
+    m_localMaskAction->setCheckable(true);
+    findChild<QMenu*>(QStringLiteral("editMenu"))->addAction(m_localMaskAction);
+    connect(m_localMaskAction, &QAction::toggled, this, &MainWindow::setLocalMaskEditingEnabled);
+    connect(m_localMaskPanel, &editor::LocalMaskPanel::toolRequested, this, &MainWindow::setLocalMaskEditingEnabled);
+    connect(m_localMaskController.get(),
+            &editor::LocalMaskController::toolOwnershipChanged,
+            this,
+            &MainWindow::localMaskOwnershipChanged);
+    connect(m_localMaskController.get(), &editor::LocalMaskController::readinessChanged, this, [this] {
+        if (m_viewRole == EditorViewRole::Mask && !m_localMaskController->readiness().parentReady)
+        {
+            if (!m_localMaskController->hasRetainedToolPresentation())
+            {
+                m_maskDisplayFrame.reset();
+                m_displayPresentationAdapter->clearFrame(facade::DisplayPresentationSlot::EditableTool);
+            }
+            m_maskDisplayDetail.reset();
+            m_displayPresentationAdapter->clearFrame(facade::DisplayPresentationSlot::Detail);
+        }
+        updateEditorActions();
+    });
+    connect(
+        m_localMaskController.get(), &editor::LocalMaskController::toolFrameAvailable, this, [this](const auto& frame) {
+            if (m_viewRole != EditorViewRole::Mask || !frame.frameProjection)
+                return;
+            const auto pixels =
+                m_displayPresentationAdapter->presentFrame(facade::DisplayPresentationSlot::EditableTool, frame.frame);
+            if (m_localMaskController->presentToolPixels(frame.capturedContext, *frame.frameProjection, pixels))
+                m_maskDisplayFrame = frame;
+        });
+    connect(m_localMaskController.get(),
+            &editor::LocalMaskController::detailFrameAvailable,
+            this,
+            [this](const auto& frame) {
+                if (m_viewRole != EditorViewRole::Mask)
+                    return;
+                const auto pixels =
+                    m_displayPresentationAdapter->presentFrame(facade::DisplayPresentationSlot::Detail, frame.frame);
+                if (m_localMaskController->presentDetailPixels(frame, pixels))
+                    m_maskDisplayDetail = frame;
+            });
+}
+
+// 목적: 명시 Apply/Esc가 필요한 action의 draft 충돌 차단
+// 입력: 없음
+// 출력: draft가 없으면 true, 그렇지 않으면 localized 안내
+bool MainWindow::requireNoLocalDraft()
+{
+    if (!m_editorClient->editorSnapshot().localMaskDraft)
+        return true;
+    statusBar()->showMessage(tr("Apply or cancel the local mask draft first."));
+    return false;
+}
+
+// 목적: 자신의 local draft 확정 후 Tool attachment 종료
+// 입력: 없음
+// 출력: foreign draft나 Apply/disable 실패 시 false
+bool MainWindow::finishLocalMasks()
+{
+    m_maskEntryPending = false;
+    if (!m_localMaskController)
+        return requireNoLocalDraft();
+    if (!m_localMaskController->finishTool(true))
+    {
+        statusBar()->showMessage(tr("Local mask changes could not be applied. The current draft is preserved."));
+        return false;
+    }
+    return true;
+}
+
+// 목적: Crop/Before/global gesture와 충돌 없이 Mask 진입 또는 종료
+// 입력: enabled: 사용자 Tool 선택
+// 출력: 성공한 attachment만 활성 view로 전환
+void MainWindow::setLocalMaskEditingEnabled(bool enabled)
+{
+    if (!m_localMaskController)
+        return;
+    if (!enabled)
+    {
+        const bool finished = finishLocalMasks();
+        const QSignalBlocker blocker(m_localMaskAction);
+        m_localMaskAction->setChecked(!finished);
+        return;
+    }
+    m_developPanel->finishActiveAdjustment();
+    if (m_editorClient->editorSnapshot().adjustmentActive || !requireNoLocalDraft() ||
+        (m_cropAction->isChecked() && !finishCropEditing(true)))
+    {
+        const QSignalBlocker blocker(m_localMaskAction);
+        m_localMaskAction->setChecked(false);
+        return;
+    }
+    const auto comparison = m_previewComparisonClient->setPreviewComparison({false});
+    if (comparison.hasError())
+    {
+        const QSignalBlocker blocker(m_localMaskAction);
+        m_localMaskAction->setChecked(false);
+        return;
+    }
+    {
+        const QSignalBlocker a(m_beforePreviewAction), b(m_splitPreviewAction);
+        m_beforePreviewAction->setChecked(false);
+        m_splitPreviewAction->setChecked(false);
+    }
+    m_previewWidget->clearComparisonPreview();
+    m_displayPresentationAdapter->clearFrame(facade::DisplayPresentationSlot::Comparison);
+    m_previewWidget->setComparisonDisplayMode(editor::PreviewWidget::ComparisonDisplayMode::After);
+    syncPreviewViewport(*m_previewPresentationClient, m_previewWidget->size());
+    m_maskEntryPending = true;
+    QTimer::singleShot(0, this, [this] {
+        if (!m_maskEntryPending)
+            return;
+        m_maskEntryPending = false;
+        m_viewRole = EditorViewRole::Mask;
+        if (!m_localMaskController->openTool())
+        {
+            m_viewRole = EditorViewRole::Normal;
+            const QSignalBlocker blocker(m_localMaskAction);
+            m_localMaskAction->setChecked(false);
+            statusBar()->showMessage(tr("Local mask preparation is unavailable."));
+        }
+        updateEditorActions();
+    });
+}
+
+// 목적: Tool attachment와 Normal 표시 소유권을 함께 전환
+// 입력: active: attachment 상태, token: 종료 시 source identity
+// 출력: matching Normal만 복귀하고 Tool cache 정리
+void MainWindow::localMaskOwnershipChanged(bool active, core::client::PreviewSourceBindingToken token)
+{
+    m_viewRole = active ? EditorViewRole::Mask : EditorViewRole::Normal;
+    m_localMaskContainer->setVisible(active);
+    m_localMaskOverlay->setVisible(active);
+    {
+        const QSignalBlocker blocker(m_localMaskAction);
+        m_localMaskAction->setChecked(active);
+    }
+    if (!active)
+    {
+        m_maskDisplayFrame.reset();
+        m_maskDisplayDetail.reset();
+        m_displayPresentationAdapter->clearFrame(facade::DisplayPresentationSlot::EditableTool);
+        m_displayPresentationAdapter->clearFrame(facade::DisplayPresentationSlot::Detail);
+        const auto current = m_editorClient->editorSnapshot();
+        if (current.sourceProcessingAllowed && m_normalHasPixels && m_cachedNormalFrame &&
+            m_cachedNormalToken == token && m_cachedNormalFrame->photoId == current.photoId &&
+            m_cachedNormalFrame->developRevision == current.developRevision &&
+            matchesPreviewContent(m_cachedNormalFrame->capturedContext, current, token))
+            presentNormalPreview(*m_cachedNormalFrame);
+    }
+    updateEditorActions();
+}
+
+// 목적: 최신 full neutral Editor snapshot을 global controls와 history UI에 반영
+// 입력: snapshot: immutable owner event
+// 출력: command echo 없이 authoritative 표시 갱신
+void MainWindow::presentEditorSnapshot(const core::client::EditorSnapshot& snapshot)
+{
+    if (snapshot != m_editorClient->editorSnapshot())
+        return;
+    if (!snapshot.adjustmentActive)
+    {
+        m_globalGestureStarted = false;
+        m_presentingEditorSnapshot = true;
+        m_developPanel->setParams(core::orchestration::fromClientDevelopParams(snapshot.params));
+        m_presentingEditorSnapshot = false;
+    }
+    m_presetPanel->setEditorAvailable(snapshot.hasSelection && snapshot.sourceProcessingAllowed &&
+                                      !snapshot.adjustmentActive);
+    updateEditorPersistenceUi(snapshot);
+    updateEditorStateUi(core::orchestration::fromClientEditorSnapshot(snapshot));
 }
 
 // 목적: Managed Catalog startup open, 복구 또는 실패 결과를 비차단 사용자 안내로 표시
@@ -650,11 +1044,13 @@ void MainWindow::presentCatalogStartupNotice()
     notice->open();
 }
 
-// 목적: status bar의 compact Activity label, indeterminate progress와 cancel control 구성
+// 목적: status bar의 persistence 상태와 compact Activity progress/cancel control 구성
 // 입력: 없음
-// 출력: 초기에는 숨겨진 Activity presentation widget 생성
+// 출력: 초기에는 숨겨진 persistence와 Activity presentation widget 생성
 void MainWindow::initializeActivityStatus()
 {
+    m_persistenceLabel = new QLabel(statusBar());
+    m_persistenceLabel->setObjectName(QStringLiteral("developPersistenceStatusLabel"));
     m_activityLabel = new QLabel(statusBar());
     m_activityLabel->setObjectName(QStringLiteral("activityStatusLabel"));
     m_activityProgressBar = new QProgressBar(statusBar());
@@ -676,9 +1072,11 @@ void MainWindow::initializeActivityStatus()
         m_activityProgressBar->hide();
         m_cancelActivityButton->hide();
     });
+    statusBar()->addPermanentWidget(m_persistenceLabel);
     statusBar()->addPermanentWidget(m_activityLabel);
     statusBar()->addPermanentWidget(m_activityProgressBar);
     statusBar()->addPermanentWidget(m_cancelActivityButton);
+    m_persistenceLabel->hide();
     m_activityLabel->hide();
     m_activityProgressBar->hide();
     m_cancelActivityButton->hide();
@@ -766,6 +1164,138 @@ void MainWindow::subscribeToPreviewPresentationEvents()
     m_previewPresentationSubscription = subscription.value();
 }
 
+// 목적: active Catalog의 사용자 preset 목록을 panel state와 동기화
+// 입력: preferredPresetId: 저장·갱신 뒤 유지할 optional preset identity
+// 출력: 목록 조회와 presentation 갱신에 성공했으면 true
+bool MainWindow::refreshPresets(std::optional<core::client::ClientPresetId> preferredPresetId)
+{
+    const bool catalogOpen = m_catalogSessionClient->catalogSnapshot().isOpen;
+    m_presetPanel->setCatalogAvailable(catalogOpen);
+    if (!catalogOpen)
+    {
+        m_presetPanel->setPresets({});
+        return false;
+    }
+
+    const core::client::PresetListResult listed = m_presetClient->listPresets();
+    if (listed.hasError())
+    {
+        LOG_WARN("preset", "Unable to list Catalog presets: {}", listed.error().technicalMessage);
+        m_presetPanel->setPresets({});
+        statusBar()->showMessage(presetFailureMessage(listed.error().code));
+        return false;
+    }
+    m_presetPanel->setPresets(listed.value(), preferredPresetId);
+    return true;
+}
+
+// 목적: 현재 Editor 보정값을 geometry 제외 사용자 preset으로 저장
+// 입력: name: 표시 이름, category: optional 분류 이름
+// 출력: 저장 결과와 갱신된 목록을 panel/status에 반영
+void MainWindow::saveCurrentPreset(const QString& name, const QString& category)
+{
+    const core::client::PresetMutationResult saved =
+        m_presetClient->saveCurrentPreset({toClientString(name), toClientString(category)});
+    if (saved.hasError())
+    {
+        presentPresetError(saved.error());
+        return;
+    }
+    m_presetPanel->clearNameDraft();
+    (void)refreshPresets(saved.value().presetId);
+    statusBar()->showMessage(tr("Preset saved."), 3000);
+}
+
+// 목적: 선택한 Catalog preset을 현재 Editor Photo에 적용
+// 입력: presetId: Catalog-scoped preset identity
+// 출력: Editor projection과 Preview lifecycle 갱신
+void MainWindow::applyPreset(qint64 presetId)
+{
+    if (!finishLocalMasks())
+        return;
+    if (m_cropAction->isChecked() && !finishCropEditing(true))
+    {
+        return;
+    }
+    syncPreviewViewport(*m_previewPresentationClient, m_previewWidget->size());
+    const core::client::EditorResult applied = m_presetClient->applyPreset({{presetId}});
+    if (applied.hasError())
+    {
+        presentPresetError(applied.error());
+        return;
+    }
+    m_presetPanel->setEditorAvailable(applied.value().hasSelection && applied.value().sourceProcessingAllowed &&
+                                      !applied.value().adjustmentActive);
+    updateEditorPersistenceUi(applied.value());
+    updateEditorStateUi(core::orchestration::fromClientEditorSnapshot(applied.value()));
+    statusBar()->showMessage(tr("Preset applied."), 3000);
+}
+
+// 목적: 사용자 확인 뒤 선택한 Catalog preset을 삭제
+// 입력: presetId: Catalog-scoped identity, label: confirmation용 표시 text
+// 출력: 삭제 성공 시 목록 갱신
+void MainWindow::removePreset(qint64 presetId, const QString& label)
+{
+    const QMessageBox::StandardButton answer = QMessageBox::question(
+        this, tr("Delete Preset"), tr("Delete preset \"%1\"?").arg(label), QMessageBox::Yes | QMessageBox::No);
+    if (answer != QMessageBox::Yes)
+    {
+        return;
+    }
+    const core::client::PresetRemovalResult removed = m_presetClient->removePreset({{presetId}});
+    if (removed.hasError())
+    {
+        presentPresetError(removed.error());
+        return;
+    }
+    (void)refreshPresets();
+    statusBar()->showMessage(tr("Preset deleted."), 3000);
+}
+
+// 목적: Preset typed error를 localized 사용자 문구와 diagnostics log로 분리
+// 입력: error: frontend-neutral code와 technical diagnostics
+// 출력: technical detail 없는 status 표시와 stale 목록 보정
+void MainWindow::presentPresetError(const core::client::ClientError& error)
+{
+    LOG_WARN("preset", "Preset operation failed: {}", error.technicalMessage);
+    if (error.code == core::client::ClientErrorCode::NotFound)
+    {
+        (void)refreshPresets();
+    }
+    if (error.code != core::client::ClientErrorCode::Cancelled)
+    {
+        statusBar()->showMessage(presetFailureMessage(error.code), 5000);
+    }
+}
+
+// 목적: Preset typed error code를 localized 사용자 안내로 변환
+// 입력: code: frontend-neutral common error category
+// 출력: technical detail이 포함되지 않은 상태 문구
+QString MainWindow::presetFailureMessage(core::client::ClientErrorCode code) const
+{
+    switch (code)
+    {
+    case core::client::ClientErrorCode::InvalidArgument:
+        return tr("Check the preset name and current photo.");
+    case core::client::ClientErrorCode::NotFound:
+        return tr("The preset no longer exists. The list was refreshed.");
+    case core::client::ClientErrorCode::PermissionDenied:
+        return tr("The catalog is not writable, so the preset could not be changed.");
+    case core::client::ClientErrorCode::DatabaseError:
+        return tr("Preset changes could not be saved because the catalog database is unavailable.");
+    case core::client::ClientErrorCode::Conflict:
+        return tr("Finish the current adjustment and try the preset again.");
+    case core::client::ClientErrorCode::Cancelled:
+        return {};
+    case core::client::ClientErrorCode::Unknown:
+    case core::client::ClientErrorCode::UnsupportedFormat:
+    case core::client::ClientErrorCode::ThumbnailUnavailable:
+    case core::client::ClientErrorCode::DecodeFailed:
+        return tr("The preset operation could not be completed.");
+    }
+    return tr("The preset operation could not be completed.");
+}
+
 // 목적: native top-level window 생성 뒤 current QScreen 관찰과 첫 ICC presentation target 설정
 // 입력: event: Qt show lifecycle event
 // 출력: screenChanged 연결과 retained Preview frame의 current monitor 재투영
@@ -792,31 +1322,50 @@ void MainWindow::showEvent(QShowEvent* event)
 // 출력: target이 바뀌면 Current/Before frame을 RAW 재처리 없이 다시 표시
 void MainWindow::updateDisplayPresentationTarget(QScreen* screen)
 {
-    if (!m_displayPresentationAdapter->setScreen(screen))
-    {
+    const bool changed = m_displayPresentationAdapter->setScreen(screen);
+    m_previewWidget->refreshSourcePixelProjection();
+    if (!changed)
         return;
-    }
-
-    const QImage current = m_displayPresentationAdapter->presentedFrame(facade::DisplayPresentationSlot::Current);
-    if (!current.isNull())
+    if (m_viewRole == EditorViewRole::Mask)
     {
-        m_previewWidget->showPreview(current);
+        if (m_maskDisplayFrame && m_maskDisplayFrame->frameProjection)
+        {
+            const bool accepted = m_localMaskController->presentToolPixels(
+                m_maskDisplayFrame->capturedContext,
+                *m_maskDisplayFrame->frameProjection,
+                m_displayPresentationAdapter->presentedFrame(facade::DisplayPresentationSlot::EditableTool));
+            if (!accepted)
+                (void)m_localMaskController->presentRetainedToolPixels(
+                    m_maskDisplayFrame->capturedContext,
+                    *m_maskDisplayFrame->frameProjection,
+                    m_displayPresentationAdapter->presentedFrame(facade::DisplayPresentationSlot::EditableTool));
+        }
+        if (m_maskDisplayDetail)
+            (void)m_localMaskController->presentDetailPixels(
+                *m_maskDisplayDetail,
+                m_displayPresentationAdapter->presentedFrame(facade::DisplayPresentationSlot::Detail));
     }
-    const QImage comparison = m_displayPresentationAdapter->presentedFrame(facade::DisplayPresentationSlot::Comparison);
-    if (!comparison.isNull())
+    else
     {
-        m_previewWidget->setComparisonPreview(comparison);
+        const auto current = m_displayPresentationAdapter->presentedFrame(facade::DisplayPresentationSlot::Current);
+        if (!current.isNull())
+            m_previewWidget->replacePreviewPixels(current);
+        const auto comparison =
+            m_displayPresentationAdapter->presentedFrame(facade::DisplayPresentationSlot::Comparison);
+        if (!comparison.isNull())
+            m_previewWidget->setComparisonPreview(comparison);
+        const auto crop = m_displayPresentationAdapter->presentedFrame(facade::DisplayPresentationSlot::CropEditing);
+        if (!crop.isNull() && m_previewWidget->isCropEditing())
+            m_previewWidget->replaceCropPreviewPixels(crop, m_presentedCropProjection);
+        const auto detail = m_displayPresentationAdapter->presentedFrame(facade::DisplayPresentationSlot::Detail);
+        if (!detail.isNull() && m_previewWidget->hasSourceDetailPreview())
+            m_previewWidget->replaceSourceDetailPixels(detail);
     }
-
-    const facade::DisplayPresentationFallbackReason fallback = m_displayPresentationAdapter->fallbackReason();
-    if (fallback == facade::DisplayPresentationFallbackReason::None ||
-        fallback == facade::DisplayPresentationFallbackReason::NoExplicitProfile ||
-        fallback == facade::DisplayPresentationFallbackReason::ServiceUnavailable)
-    {
-        return;
-    }
-    LOG_WARN("color", "Monitor ICC presentation fell back to sRGB: {}", static_cast<int>(fallback));
-    statusBar()->showMessage(tr("Monitor color profile unavailable; showing sRGB."), 5000);
+    const auto fallback = m_displayPresentationAdapter->fallbackReason();
+    if (fallback != facade::DisplayPresentationFallbackReason::None &&
+        fallback != facade::DisplayPresentationFallbackReason::NoExplicitProfile &&
+        fallback != facade::DisplayPresentationFallbackReason::ServiceUnavailable)
+        statusBar()->showMessage(tr("Monitor color profile unavailable; showing sRGB."), 5000);
 }
 
 // 목적: immutable Preview snapshot/event를 image·analysis·status presentation에 반영
@@ -824,68 +1373,178 @@ void MainWindow::updateDisplayPresentationTarget(QScreen* screen)
 // 출력: PreviewWidget과 DevelopPanel 표시 갱신
 void MainWindow::handlePreviewPresentationEvent(const core::client::PreviewPresentationEvent& event)
 {
-    handlePreviewComparisonEvent(event);
-    const core::client::EditorSnapshot editor = m_editorClient->editorSnapshot();
-    const core::client::PreviewFrameSnapshot* frame = nullptr;
-    if ((event.frameUpdated || event.initial) && event.snapshot.currentFrame.has_value())
+    if (m_lastPreviewEventSequence.value != 0 && event.sequence.value <= m_lastPreviewEventSequence.value)
+        return;
+    m_lastPreviewEventSequence = event.sequence;
+    const auto current = m_editorClient->editorSnapshot();
+    if (current.hasSelection &&
+        (event.snapshot.selectedPhotoId != current.photoId ||
+         event.snapshot.developRevision != current.developRevision ||
+         (event.snapshot.contentRevision && event.snapshot.contentRevision != current.contentRevision)))
+        return;
+    if ((current.hasSelection && m_presentedPreviewPhoto != current.photoId) ||
+        (m_presentedSourceToken.value != 0 && m_presentedSourceToken != event.snapshot.sourceBindingToken))
     {
-        frame = &*event.snapshot.currentFrame;
-        if (!editor.hasSelection || editor.photoId != frame->photoId ||
-            editor.developRevision != frame->developRevision)
+        m_normalDetailParent.reset();
+        m_cropDetailParent.reset();
+        m_legacyNormalRequest.reset();
+        m_legacyNormalGeometry.reset();
+        m_normalHasPixels = m_cropHasPixels = false;
+        m_cachedNormalFrame.reset();
+        if (m_viewRole != EditorViewRole::Mask)
         {
-            frame = nullptr;
+            m_previewWidget->suspendPreview();
+            if (m_previewWidget->isCropEditing())
+                m_previewWidget->suspendPreview(true);
         }
     }
-    if (frame != nullptr)
+    m_presentedPreviewPhoto = event.snapshot.selectedPhotoId;
+    m_presentedSourceToken = event.snapshot.sourceBindingToken;
+    if (m_viewRole != EditorViewRole::Mask)
     {
-        const QImage image =
-            m_displayPresentationAdapter->presentFrame(facade::DisplayPresentationSlot::Current, frame->frame);
-        if (!image.isNull())
-        {
-            m_previewWidget->showPreview(image);
-        }
-        if (frame->mode == core::client::PreviewPresentationMode::Final && frame->analysis.has_value())
-        {
-            m_developPanel->setHistogram(facade::toDevelopHistogram(frame->analysis->histogram));
-            m_developPanel->setClippingSummary(facade::toDevelopClipping(frame->analysis->clipping));
-        }
-        m_developPanel->setEnabled(true);
-
-        const QString displayName =
-            editor.source.has_value() ? fromClientString(editor.source->displayName) : QString{};
-        statusBar()->showMessage(frame->tier == core::client::PreviewFrameTier::Standard
-                                     ? tr("Showing standard preview for %1.").arg(displayName)
-                                     : tr("Showing %1.").arg(displayName));
+        handlePreviewComparisonEvent(event);
+        handlePreviewCropEditingEvent(event);
     }
-    else if (!event.snapshot.currentFrame.has_value())
+    const auto& frame = event.snapshot.currentFrame;
+    if ((event.frameUpdated || event.initial) && frame && current.hasSelection && frame->photoId == current.photoId &&
+        frame->developRevision == current.developRevision && frame->previewSequence == event.snapshot.previewSequence &&
+        (!frame->capturedContext || (frame->capturedContext->requestId == frame->requestId &&
+                                     frame->capturedContext->role == core::client::PreviewFrameRole::Normal &&
+                                     frame->capturedContext->previewSequence == frame->previewSequence)) &&
+        matchesPreviewContent(frame->capturedContext, current, event.snapshot.sourceBindingToken))
     {
+        if (!frame->frameProjection || displayDetailParent(frame->capturedContext,
+                                                           frame->frameProjection,
+                                                           core::client::PreviewFrameRole::Normal,
+                                                           frame->requestId))
+            presentNormalPreview(*frame);
+        else
+        {
+            m_normalHasPixels = false;
+            m_normalDetailParent.reset();
+            m_legacyNormalRequest.reset();
+            m_cachedNormalFrame.reset();
+            m_displayPresentationAdapter->clearFrame(facade::DisplayPresentationSlot::Current);
+            if (m_viewRole != EditorViewRole::Mask)
+                m_previewWidget->suspendPreview();
+            updatePreviewSourceReference();
+        }
+    }
+    else if (!frame)
+    {
+        m_normalHasPixels = false;
+        m_normalDetailParent.reset();
+        m_legacyNormalRequest.reset();
+        m_legacyNormalGeometry.reset();
+        m_cachedNormalFrame.reset();
         m_displayPresentationAdapter->clearFrame(facade::DisplayPresentationSlot::Current);
+        m_developPanel->setClippingAnalysisPending();
+        if (m_viewRole != EditorViewRole::Mask)
+            m_previewWidget->suspendPreview();
+        updatePreviewSourceReference();
     }
-    if (event.warning.has_value())
-    {
-        LOG_WARN("preview", "Preview warning: {}", event.warning->error.technicalMessage);
-    }
-    if (!event.terminal.has_value() || event.terminal->state != core::client::PreviewTerminalState::Failed)
-    {
+    handlePreviewDetailEvent(event);
+    const auto& terminal = event.terminal;
+    if (!terminal || terminal->state != core::client::PreviewTerminalState::Failed ||
+        (terminal->photoId && (!current.hasSelection || terminal->photoId != current.photoId ||
+                               terminal->developRevision != current.developRevision)) ||
+        !matchesPreviewContent(terminal->capturedContext, current, event.snapshot.sourceBindingToken) ||
+        (terminal->capturedContext && terminal->previewSequence != event.snapshot.previewSequence) ||
+        (!terminal->requestId && m_normalHasPixels) || (frame && terminal->requestId != frame->requestId))
         return;
-    }
-
-    if (event.terminal->photoId.has_value() && (!editor.hasSelection || editor.photoId != *event.terminal->photoId ||
-                                                editor.developRevision != event.terminal->developRevision))
-    {
+    if (m_viewRole == EditorViewRole::Mask || m_previewWidget->isCropEditing())
         return;
-    }
-
-    if (event.terminal->error.has_value())
-    {
-        LOG_WARN("preview", "Preview failed: {}", event.terminal->error->technicalMessage);
-    }
-    m_developPanel->setEnabled(false);
+    m_developPanel->setAdjustmentControlsEnabled(false);
     (void)m_previewComparisonClient->setPreviewComparison({false});
     m_displayPresentationAdapter->clearFrame(facade::DisplayPresentationSlot::Current);
+    m_displayPresentationAdapter->clearFrame(facade::DisplayPresentationSlot::Detail);
+    m_previewWidget->clearSourcePixelReference();
+    m_sourcePixelsAction->setEnabled(false);
     m_previewWidget->showMessage(tr("Unable to load preview."));
-    const QString displayName = editor.source.has_value() ? fromClientString(editor.source->displayName) : QString{};
-    statusBar()->showMessage(tr("Preview unavailable for %1.").arg(displayName));
+}
+
+// 목적: Normal pixels와 matching Final analysis를 같은 camera에 표시
+// 입력: frame: 유효성이 확인된 현재 frame
+// 출력: optional exact parent와 raster-local clipping 상태
+void MainWindow::presentNormalPreview(const core::client::PreviewFrameSnapshot& frame)
+{
+    const auto image =
+        m_displayPresentationAdapter->presentFrame(facade::DisplayPresentationSlot::Current, frame.frame);
+    if (image.isNull())
+        return;
+    m_cachedNormalFrame = frame;
+    m_cachedNormalToken = m_presentedSourceToken;
+    m_normalHasPixels = true;
+    m_normalHasCanonicalProjection = frame.frameProjection.has_value();
+    m_normalDetailParent.reset();
+    m_legacyNormalRequest.reset();
+    m_legacyNormalGeometry.reset();
+    const bool final = frame.mode == core::client::PreviewPresentationMode::Final;
+    if (final)
+    {
+        if (frame.tier == core::client::PreviewFrameTier::Standard)
+            m_normalDetailParent = displayDetailParent(
+                frame.capturedContext, frame.frameProjection, core::client::PreviewFrameRole::Normal, frame.requestId);
+        if (!frame.frameProjection && frame.sourceGeometry)
+        {
+            m_legacyNormalRequest = frame.requestId;
+            m_legacyNormalGeometry = frame.sourceGeometry;
+        }
+        if (frame.analysis)
+        {
+            m_developPanel->setHistogram(facade::toDevelopHistogram(frame.analysis->histogram));
+            m_developPanel->setClippingSummary(facade::toDevelopClipping(frame.analysis->clipping));
+        }
+    }
+    if (!final || !frame.analysis)
+        m_developPanel->setClippingAnalysisPending();
+    if (m_viewRole != EditorViewRole::Mask)
+    {
+        m_previewWidget->clearHardClippingOverlay();
+        if (frame.frameProjection || final)
+            m_previewWidget->showPreview(image, frame.frameProjection);
+        else
+            m_previewWidget->replacePreviewPixels(image);
+        if (final && frame.analysis && frame.analysis->hardClippingMap)
+            m_previewWidget->setHardClippingOverlay(*frame.analysis->hardClippingMap);
+    }
+    updatePreviewSourceReference();
+    m_developPanel->setAdjustmentControlsEnabled(true);
+    if (m_viewRole != EditorViewRole::Mask)
+    {
+        const auto current = m_editorClient->editorSnapshot();
+        const auto name = current.source ? fromClientString(current.source->displayName) : QString{};
+        statusBar()->showMessage(frame.tier == core::client::PreviewFrameTier::Standard
+                                     ? tr("Showing standard preview for %1.").arg(name)
+                                     : tr("Showing %1.").arg(name));
+    }
+}
+
+// 목적: active view의 accepted Final reference만 source detail camera에 연결
+// 입력: 없음
+// 출력: exact 또는 legacy parent 연결; pending에서는 camera 유지
+void MainWindow::updatePreviewSourceReference()
+{
+    if (m_viewRole == EditorViewRole::Mask)
+    {
+        m_sourcePixelsAction->setEnabled(m_localMaskController && m_localMaskController->readiness().parentReady);
+        return;
+    }
+    const bool crop = m_previewWidget->isCropEditing();
+    const auto& parent = crop ? m_cropDetailParent : m_normalDetailParent;
+    if (parent)
+    {
+        const auto& region = parent->projection.canonicalRegion;
+        m_previewWidget->setSourcePixelReference(parent->context.requestId, {region.width, region.height}, parent);
+    }
+    else if (!crop && m_legacyNormalRequest && m_legacyNormalGeometry)
+        m_previewWidget->setSourcePixelReference(*m_legacyNormalRequest, *m_legacyNormalGeometry);
+    else if (crop ? (m_cropHasPixels && !m_presentedCropProjection)
+                  : (m_normalHasPixels && !m_normalHasCanonicalProjection))
+        m_previewWidget->clearSourcePixelReference();
+    else
+        m_previewWidget->suspendSourcePixelReference();
+    m_sourcePixelsAction->setEnabled(parent.has_value() || (!crop && m_legacyNormalRequest.has_value()));
 }
 
 // 목적: 비교 snapshot과 warning/terminal을 After frame과 독립적으로 표시
@@ -893,7 +1552,25 @@ void MainWindow::handlePreviewPresentationEvent(const core::client::PreviewPrese
 // 출력: 비교 frame·action 상태 갱신
 void MainWindow::handlePreviewComparisonEvent(const core::client::PreviewPresentationEvent& event)
 {
-    if (!event.initial && !event.comparison.has_value())
+    if (m_pendingComparisonCommand && (m_pendingComparisonPhotoId != m_editorClient->editorSnapshot().photoId ||
+                                       m_pendingComparisonSourceToken != event.snapshot.sourceBindingToken))
+        m_pendingComparisonCommand.reset();
+    if (m_pendingComparisonCommand && event.snapshot.selectedPhotoId == m_editorClient->editorSnapshot().photoId)
+    {
+        const auto& pending = *m_pendingComparisonCommand;
+        const auto& comparison = event.snapshot.comparison;
+        const bool matchingTerminal = pending.activeRequestId && event.comparison && event.comparison->terminal &&
+                                      event.comparison->terminal->requestId == pending.activeRequestId;
+        const bool matchingRequest =
+            !pending.activeRequestId || comparison.activeRequestId == pending.activeRequestId ||
+            (comparison.baselineFrame && comparison.baselineFrame->requestId == pending.activeRequestId) ||
+            matchingTerminal;
+        if ((comparison.enabled != pending.enabled && !matchingTerminal) || !matchingRequest)
+            return;
+        m_pendingComparisonCommand.reset();
+    }
+    if (!event.initial && !event.comparison.has_value() &&
+        event.snapshot.comparison.enabled == (m_beforePreviewAction->isChecked() || m_splitPreviewAction->isChecked()))
     {
         return;
     }
@@ -911,10 +1588,17 @@ void MainWindow::handlePreviewComparisonEvent(const core::client::PreviewPresent
     else if (event.snapshot.comparison.baselineFrame.has_value() &&
              event.snapshot.comparison.baselineFrame->photoId == editor.photoId)
     {
+        if (!validComparisonProjection(*event.snapshot.comparison.baselineFrame, event.snapshot.sourceBindingToken))
+        {
+            m_displayPresentationAdapter->clearFrame(facade::DisplayPresentationSlot::Comparison);
+            m_previewWidget->clearComparisonPreview();
+            return;
+        }
         const QImage image = m_displayPresentationAdapter->presentFrame(facade::DisplayPresentationSlot::Comparison,
                                                                         event.snapshot.comparison.baselineFrame->frame);
         if (!image.isNull())
         {
+            m_previewWidget->setComparisonProjection(event.snapshot.comparison.baselineFrame->frameProjection);
             m_previewWidget->setComparisonPreview(image);
         }
     }
@@ -933,11 +1617,196 @@ void MainWindow::handlePreviewComparisonEvent(const core::client::PreviewPresent
     }
 }
 
+// 목적: crop-edit snapshot과 lifecycle을 full-frame overlay presentation에 반영
+// 입력: event: immutable crop editing snapshot/transition
+// 출력: crop action, display slot과 PreviewWidget transient state 갱신
+void MainWindow::handlePreviewCropEditingEvent(const core::client::PreviewPresentationEvent& event)
+{
+    if (!event.initial && !event.cropEditing && event.snapshot.cropEditing.enabled == m_cropAction->isChecked())
+    {
+        return;
+    }
+    const auto editor = m_editorClient->editorSnapshot();
+    if (!event.snapshot.cropEditing.enabled || !editor.hasSelection || event.snapshot.selectedPhotoId != editor.photoId)
+    {
+        clearCropEditingPresentation();
+        return;
+    }
+    {
+        const QSignalBlocker blocker(m_cropAction);
+        m_cropAction->setChecked(true);
+    }
+    const auto& frame = event.snapshot.cropEditing.fullFrame;
+    if (!frame)
+    {
+        m_cropDetailParent.reset();
+        m_cropHasPixels = false;
+        m_displayPresentationAdapter->clearFrame(facade::DisplayPresentationSlot::CropEditing);
+        if (m_previewWidget->isCropEditing())
+        {
+            m_previewWidget->suspendPreview(true);
+        }
+        m_applyCropButton->setEnabled(false);
+        updatePreviewSourceReference();
+        return;
+    }
+    if (!(event.initial || (event.cropEditing && event.cropEditing->frameUpdated)) ||
+        frame->photoId != editor.photoId || frame->capturedDevelopRevision != editor.developRevision ||
+        !matchesPreviewContent(frame->capturedContext, editor, event.snapshot.sourceBindingToken))
+    {
+        return;
+    }
+    const auto parent = displayDetailParent(
+        frame->capturedContext, frame->frameProjection, core::client::PreviewFrameRole::EditableTool, frame->requestId);
+    if (frame->frameProjection &&
+        (!parent ||
+         parent->projection.canonicalRegion != core::types::PixelRect{0,
+                                                                      0,
+                                                                      parent->projection.canonicalFullGeometry.width,
+                                                                      parent->projection.canonicalFullGeometry.height}))
+    {
+        m_cropDetailParent.reset();
+        m_cropHasPixels = false;
+        m_displayPresentationAdapter->clearFrame(facade::DisplayPresentationSlot::CropEditing);
+        m_previewWidget->suspendPreview(true);
+        updatePreviewSourceReference();
+        return;
+    }
+    const auto image =
+        m_displayPresentationAdapter->presentFrame(facade::DisplayPresentationSlot::CropEditing, frame->frame);
+    if (image.isNull())
+    {
+        return;
+    }
+    if (!m_previewWidget->isCropEditing() || m_presentedCropProjection != frame->frameProjection)
+    {
+        m_previewWidget->beginCropEditing(image, editor.params.crop, frame->frameProjection);
+    }
+    else
+    {
+        m_previewWidget->replaceCropPreviewPixels(image, frame->frameProjection);
+    }
+    m_presentedCropProjection = frame->frameProjection;
+    m_cropHasPixels = true;
+    m_cropDetailParent = frame->tier == core::client::PreviewFrameTier::Standard ? parent : std::nullopt;
+    updatePreviewSourceReference();
+    m_workspace->setCropContextStripOpen(true);
+    m_applyCropButton->setEnabled(true);
+    m_resetCropAction->setEnabled(true);
+    statusBar()->showMessage(
+        tr("Drag the crop handles or draw a new crop. Press Apply or Enter to commit; Esc cancels."));
+}
+
+// 목적: bounded source-detail snapshot과 lifecycle을 current Preview camera에 투영
+// 입력: event: immutable detail transition 또는 initial snapshot
+// 출력: retained detail frame, fallback 상태와 diagnostics 갱신
+void MainWindow::handlePreviewDetailEvent(const core::client::PreviewPresentationEvent& event)
+{
+    if (m_viewRole == EditorViewRole::Mask)
+        return;
+    if (!event.initial && !event.detail)
+    {
+        return;
+    }
+    if (!event.snapshot.detail.enabled || (event.detail && event.detail->requestStarted))
+    {
+        m_displayPresentationAdapter->clearFrame(facade::DisplayPresentationSlot::Detail);
+        m_previewWidget->clearSourceDetailPreview();
+    }
+    const auto& detail = event.snapshot.detail.frame;
+    const auto editor = m_editorClient->editorSnapshot();
+    if (event.snapshot.detail.enabled && detail && detail->frame.width() == detail->region.width &&
+        detail->frame.height() == detail->region.height && validDetailIdentity(*detail, event.snapshot, editor) &&
+        matchesPreviewContent(detail->capturedContext, editor, event.snapshot.sourceBindingToken) &&
+        m_previewWidget->acceptsSourceDetail(
+            detail->sourceFrameRequestId, detail->region, detail->exactParent, detail->frameProjection))
+    {
+        const auto image =
+            m_displayPresentationAdapter->presentFrame(facade::DisplayPresentationSlot::Detail, detail->frame);
+        if (!image.isNull())
+        {
+            m_previewWidget->setSourceDetailPreview(image, detail->region, detail->frameProjection);
+            statusBar()->showMessage(tr("Showing source detail."));
+        }
+    }
+    if (event.detail && event.detail->warning &&
+        matchesPreviewContent(event.detail->warning->capturedContext, editor, event.snapshot.sourceBindingToken))
+    {
+        LOG_WARN("preview", "Source detail warning: {}", event.detail->warning->error.technicalMessage);
+    }
+    if (event.detail && event.detail->terminal && event.detail->terminal->error &&
+        matchesPreviewContent(event.detail->terminal->capturedContext, editor, event.snapshot.sourceBindingToken) &&
+        !m_previewWidget->hasSourceDetailPreview())
+    {
+        LOG_WARN("preview", "Source detail failed: {}", event.detail->terminal->error->technicalMessage);
+        statusBar()->showMessage(tr("Source detail is unavailable; showing the standard preview."));
+    }
+}
+
+// 목적: PreviewWidget camera가 계산한 visible source region을 Product command로 전달
+// 입력: sourceFrameRequestId: current Final identity, region: bounded crop-local source 범위
+// 출력: accepted detail lifecycle 시작 또는 Standard fallback 안내
+void MainWindow::requestPreviewDetail(core::client::PreviewRequestId sourceFrameRequestId,
+                                      const core::client::PreviewSourceRegion& region)
+{
+    if (m_viewRole == EditorViewRole::Mask)
+        return;
+    const auto& parent = m_previewWidget->isCropEditing() ? m_cropDetailParent : m_normalDetailParent;
+    if ((parent && parent->context.requestId != sourceFrameRequestId) ||
+        (!parent && (m_previewWidget->isCropEditing() || m_legacyNormalRequest != sourceFrameRequestId)))
+    {
+        return;
+    }
+    const auto result = m_previewDetailClient->setPreviewDetail({true, sourceFrameRequestId, region, parent});
+    if (result.hasValue())
+    {
+        statusBar()->showMessage(tr("Loading source detail; showing the standard preview."));
+        return;
+    }
+    LOG_WARN("preview", "Unable to request source detail: {}", result.error().technicalMessage);
+    m_displayPresentationAdapter->clearFrame(facade::DisplayPresentationSlot::Detail);
+    m_previewWidget->clearSourceDetailPreview();
+    statusBar()->showMessage(tr("Source detail is unavailable; showing the standard preview."));
+}
+
+// 목적: source projection 종료를 authoritative detail command 해제로 전달
+// 입력: 없음
+// 출력: retained detail slot과 Product detail lifecycle 해제
+void MainWindow::clearPreviewDetail()
+{
+    if (m_viewRole == EditorViewRole::Mask)
+        return;
+    m_displayPresentationAdapter->clearFrame(facade::DisplayPresentationSlot::Detail);
+    m_previewWidget->clearSourceDetailPreview();
+    const core::client::PreviewDetailResult result = m_previewDetailClient->setPreviewDetail({false, {}, {}});
+    if (result.hasError())
+    {
+        LOG_WARN("preview", "Unable to clear source detail: {}", result.error().technicalMessage);
+    }
+}
+
 // 목적: Before·Split GUI mode를 Core 비교 command와 동기화
 // 입력: split: 분할 표시 여부, enabled: 선택한 action의 활성 상태
 // 출력: 비교 요청 또는 After 표시 복귀
 void MainWindow::setPreviewComparisonMode(bool split, bool enabled)
 {
+    if (enabled && !finishLocalMasks())
+    {
+        const QSignalBlocker a(m_beforePreviewAction), b(m_splitPreviewAction);
+        m_beforePreviewAction->setChecked(false);
+        m_splitPreviewAction->setChecked(false);
+        return;
+    }
+    if (enabled && m_cropAction->isChecked())
+    {
+        if (!finishCropEditing(true))
+        {
+            const QSignalBlocker a(m_beforePreviewAction), b(m_splitPreviewAction);
+            m_beforePreviewAction->setChecked(false);
+            m_splitPreviewAction->setChecked(false);
+            return;
+        }
+    }
     QAction* const otherAction = split ? m_beforePreviewAction : m_splitPreviewAction;
     if (enabled)
     {
@@ -963,11 +1832,233 @@ void MainWindow::setPreviewComparisonMode(bool split, bool enabled)
     const auto mode = !comparing ? editor::PreviewWidget::ComparisonDisplayMode::After
                       : split    ? editor::PreviewWidget::ComparisonDisplayMode::Split
                                  : editor::PreviewWidget::ComparisonDisplayMode::Before;
+    m_pendingComparisonCommand = result.value();
+    const auto& captured = result.value().activeCapturedContext;
+    m_pendingComparisonPhotoId = captured ? captured->photoId : m_editorClient->editorSnapshot().photoId;
+    m_pendingComparisonSourceToken = captured ? captured->sourceBindingToken : m_presentedSourceToken;
     m_previewWidget->setComparisonDisplayMode(mode);
     if (comparing)
     {
         statusBar()->showMessage(tr("Preparing default Develop preview..."));
     }
+}
+
+// 목적: Crop action 상태를 Core full-frame source command와 동기화
+// 입력: enabled: crop tool 활성화 여부
+// 출력: accepted source를 기다리거나 일반 Preview로 복귀
+void MainWindow::setCropEditingEnabled(bool enabled)
+{
+    if (enabled && !finishLocalMasks())
+    {
+        const QSignalBlocker blocker(m_cropAction);
+        m_cropAction->setChecked(false);
+        return;
+    }
+    if (!enabled)
+    {
+        if (!finishCropEditing(true))
+        {
+            const QSignalBlocker blocker(m_cropAction);
+            m_cropAction->setChecked(true);
+        }
+        return;
+    }
+    if (enabled)
+    {
+        const core::client::EditorSnapshot editor = m_editorClient->editorSnapshot();
+        if (!editor.hasSelection || !editor.sourceProcessingAllowed)
+        {
+            const QSignalBlocker blocker(m_cropAction);
+            m_cropAction->setChecked(false);
+            return;
+        }
+        const QSignalBlocker beforeBlocker(m_beforePreviewAction);
+        const QSignalBlocker splitBlocker(m_splitPreviewAction);
+        m_beforePreviewAction->setChecked(false);
+        m_splitPreviewAction->setChecked(false);
+        (void)m_previewComparisonClient->setPreviewComparison({false});
+        m_displayPresentationAdapter->clearFrame(facade::DisplayPresentationSlot::Comparison);
+        m_previewWidget->clearComparisonPreview();
+        m_previewWidget->setComparisonDisplayMode(editor::PreviewWidget::ComparisonDisplayMode::After);
+        m_workspace->setCropContextStripOpen(true);
+        m_applyCropButton->setEnabled(false);
+    }
+
+    const core::client::PreviewCropEditingResult result = m_previewCropEditingClient->setPreviewCropEditing({enabled});
+    if (result.hasError())
+    {
+        const QSignalBlocker blocker(m_cropAction);
+        m_cropAction->setChecked(false);
+        m_workspace->setCropContextStripOpen(false);
+        statusBar()->showMessage(tr("Crop preview is unavailable."));
+        return;
+    }
+    if (enabled)
+    {
+        statusBar()->showMessage(tr("Preparing crop preview..."));
+        m_viewRole = EditorViewRole::Crop;
+        return;
+    }
+}
+
+// 목적: GUI-owned crop draft를 기존 adjustment transaction으로 한 번 commit
+// 입력: crop: orientation 적용 full-frame 기준 normalized rectangle
+// 출력: whole-recipe update와 one-step undo history가 성공했으면 true
+bool MainWindow::commitCropGesture(const core::types::NormalizedCrop& crop)
+{
+    if (!core::types::isValidNormalizedCrop(crop))
+    {
+        return false;
+    }
+    const core::client::EditorSnapshot editor = m_editorClient->editorSnapshot();
+    if (!editor.hasSelection)
+    {
+        return false;
+    }
+    if (editor.params.crop == crop)
+    {
+        return true;
+    }
+    syncPreviewViewport(*m_previewPresentationClient, m_previewWidget->size());
+    const core::client::EditorResult started = m_editorClient->beginAdjustment();
+    if (started.hasError())
+    {
+        LOG_WARN("catalog", "Unable to begin crop Adjustment: {}", started.error().technicalMessage);
+        return false;
+    }
+
+    core::client::EditorDevelopParams params = editor.params;
+    params.crop = crop;
+    const core::client::EditorResult updated = m_editorClient->updateDevelopParams({params});
+    const core::client::EditorResult finished = m_editorClient->endAdjustment();
+    if (updated.hasError() || finished.hasError())
+    {
+        const core::client::ClientError& error = updated.hasError() ? updated.error() : finished.error();
+        LOG_WARN("catalog", "Unable to commit crop Adjustment: {}", error.technicalMessage);
+        statusBar()->showMessage(tr("Crop could not be applied."));
+        return false;
+    }
+    return true;
+}
+
+// 목적: 현재 crop draft를 commit하고 crop editing session 종료
+// 입력: 없음
+// 출력: commit 또는 no-op 성공 시 session 종료
+void MainWindow::applyCropEditing()
+{
+    if (finishCropEditing(true))
+    {
+        statusBar()->showMessage(tr("Crop applied."));
+    }
+}
+
+// 목적: 현재 crop draft를 폐기하고 committed Crop을 유지한 채 session 종료
+// 입력: 없음
+// 출력: Product crop 변경 없이 crop source 해제
+void MainWindow::cancelCropEditing()
+{
+    if (finishCropEditing(false))
+    {
+        statusBar()->showMessage(tr("Crop changes discarded."));
+    }
+}
+
+// 목적: 선택적으로 current draft를 commit한 뒤 crop source와 presentation 종료
+// 입력: commitDraft: true이면 session 종료 전에 current draft commit
+// 출력: 요청한 commit과 source 해제가 모두 성공하면 true
+bool MainWindow::finishCropEditing(bool commitDraft)
+{
+    if (commitDraft && m_previewWidget->isCropEditing() && !commitCropGesture(m_previewWidget->cropDraft()))
+    {
+        return false;
+    }
+    const core::client::PreviewCropEditingResult result = m_previewCropEditingClient->setPreviewCropEditing({false});
+    if (result.hasError())
+    {
+        LOG_WARN("preview", "Unable to finish Crop editing: {}", result.error().technicalMessage);
+        statusBar()->showMessage(tr("Crop preview could not be closed."));
+        return false;
+    }
+    clearCropEditingPresentation();
+    return true;
+}
+
+// 목적: Core invalidation 뒤 GUI-owned crop presentation만 폐기
+// 입력: 없음
+// 출력: action, controls, retained frame과 PreviewWidget state 초기화
+void MainWindow::clearCropEditingPresentation()
+{
+    if (m_viewRole == EditorViewRole::Crop)
+        m_viewRole = EditorViewRole::Normal;
+    m_cropDetailParent.reset();
+    m_presentedCropProjection.reset();
+    m_cropHasPixels = false;
+    const QSignalBlocker blocker(m_cropAction);
+    m_cropAction->setChecked(false);
+    m_workspace->setCropContextStripOpen(false);
+    m_applyCropButton->setEnabled(false);
+    m_displayPresentationAdapter->clearFrame(facade::DisplayPresentationSlot::CropEditing);
+    m_previewWidget->endCropEditing();
+    updatePreviewSourceReference();
+    updateEditorActions();
+}
+
+// 목적: 현재 committed crop을 full-frame identity로 reset
+// 입력: 없음
+// 출력: active session이면 draft만, 아니면 기존 adjustment transaction으로 reset
+void MainWindow::resetCrop()
+{
+    if (!finishLocalMasks())
+        return;
+    if (m_previewWidget->isCropEditing())
+    {
+        m_previewWidget->resetCropDraft();
+        statusBar()->showMessage(tr("Crop reset in the current draft. Apply to commit."));
+        return;
+    }
+    (void)commitCropGesture(core::types::NormalizedCrop{});
+}
+
+// 목적: 현재 rotation과 committed crop을 한 recipe로 합성해 90도 회전
+// 입력: delta: clockwise 또는 counterclockwise right-angle rotation
+// 출력: 기존 adjustment transaction의 one-step history로 전체 recipe 갱신
+void MainWindow::rotateCurrentPhoto(const core::types::RightAngleRotation delta)
+{
+    if (!finishLocalMasks())
+        return;
+    if (m_cropAction->isChecked() && !finishCropEditing(true))
+    {
+        return;
+    }
+    const core::client::EditorSnapshot editor = m_editorClient->editorSnapshot();
+    if (!editor.hasSelection || !editor.sourceProcessingAllowed)
+    {
+        return;
+    }
+
+    syncPreviewViewport(*m_previewPresentationClient, m_previewWidget->size());
+    const core::client::EditorResult started = m_editorClient->beginAdjustment();
+    if (started.hasError())
+    {
+        LOG_WARN("catalog", "Unable to begin rotation Adjustment: {}", started.error().technicalMessage);
+        return;
+    }
+
+    core::client::EditorDevelopParams params = editor.params;
+    params.rightAngleRotation = core::types::composeRightAngleRotation(params.rightAngleRotation, delta);
+    params.crop = core::types::rotateNormalizedCrop(params.crop, delta);
+    const core::client::EditorResult updated = m_editorClient->updateDevelopParams({params});
+    const core::client::EditorResult finished = m_editorClient->endAdjustment();
+    if (updated.hasError() || finished.hasError())
+    {
+        const core::client::ClientError& error = updated.hasError() ? updated.error() : finished.error();
+        LOG_WARN("catalog", "Unable to commit rotation Adjustment: {}", error.technicalMessage);
+        statusBar()->showMessage(tr("Photo could not be rotated."));
+        return;
+    }
+    statusBar()->showMessage(delta == core::types::RightAngleRotation::Clockwise90
+                                 ? tr("Photo rotated clockwise.")
+                                 : tr("Photo rotated counterclockwise."));
 }
 
 // 목적: immutable Catalog thumbnail frame/issue/terminal을 list presentation에 반영
@@ -1040,7 +2131,7 @@ void MainWindow::handleFolderOperationStarted(const core::client::FolderOperatio
         return;
     }
 
-    m_developPanel->setEnabled(false);
+    m_developPanel->setAdjustmentControlsEnabled(false);
     m_developPanel->clearHistogram();
     (void)m_editorClient->clearEditorSelection();
     resetCatalogPhotoPage();
@@ -1228,6 +2319,7 @@ void MainWindow::closeEvent(QCloseEvent* event)
 {
     if (confirmPendingSave())
     {
+        settings::EditorSettings(*m_applicationSettings).saveDrawerWorkspaceState(m_workspace->drawerState());
         QMainWindow::closeEvent(event);
         return;
     }
@@ -1287,7 +2379,7 @@ void MainWindow::openCatalog()
 // 출력: 없음
 void MainWindow::closeCatalog()
 {
-    if (m_folderOperationActive || !m_catalogSessionClient->catalogSnapshot().isOpen || !confirmPendingSave())
+    if (m_folderOperationActive || !m_catalogSessionClient->catalogSnapshot().isOpen || !prepareEditorTransition())
     {
         return;
     }
@@ -1336,8 +2428,11 @@ void MainWindow::closeCatalog()
     m_importFolderAction->setEnabled(false);
     m_closeCatalogAction->setEnabled(false);
     m_openFolderAction->setEnabled(false);
-    m_developPanel->setEnabled(false);
+    m_developPanel->setAdjustmentControlsEnabled(false);
     m_developPanel->clearHistogram();
+    m_presetPanel->setEditorAvailable(false);
+    m_presetPanel->setCatalogAvailable(false);
+    m_presetPanel->setPresets({});
     m_previewWidget->showMessage(tr("Open or create a catalog to browse photos."));
     updateEditorActions();
     updateProjectActions();
@@ -1355,11 +2450,12 @@ bool MainWindow::openCatalogPath(const QString& catalogPath, core::client::Catal
         m_importFolderAction->setEnabled(true);
         m_closeCatalogAction->setEnabled(true);
         m_openFolderAction->setEnabled(true);
+        (void)refreshPresets();
         statusBar()->showMessage(tr("This catalog is already open."));
         return true;
     }
 
-    if (!confirmPendingSave())
+    if (!prepareEditorTransition())
     {
         return false;
     }
@@ -1402,6 +2498,7 @@ bool MainWindow::openCatalogPath(const QString& catalogPath, core::client::Catal
         if (m_catalogSessionClient->catalogSnapshot().isOpen)
         {
             (void)refreshCatalogPhotos();
+            (void)refreshPresets();
         }
         m_closeCatalogAction->setEnabled(m_catalogSessionClient->catalogSnapshot().isOpen);
         m_openFolderAction->setEnabled(m_catalogSessionClient->catalogSnapshot().isOpen);
@@ -1410,7 +2507,9 @@ bool MainWindow::openCatalogPath(const QString& catalogPath, core::client::Catal
         return false;
     }
 
-    return refreshCatalogPhotos();
+    const bool photosRefreshed = refreshCatalogPhotos();
+    (void)refreshPresets();
+    return photosRefreshed;
 }
 
 // 목적: 이미 열린 Catalog의 photo 목록과 관련 action을 현재 window에 반영
@@ -1531,7 +2630,7 @@ bool MainWindow::refreshCatalogProjects(std::optional<core::catalog::ProjectId> 
     {
         const QString projectName = fromClientString(project.name);
         const int index = m_catalogProjectScopeComboBox->count();
-        m_catalogProjectScopeComboBox->addItem(projectName, project.id.value);
+        m_catalogProjectScopeComboBox->addItem(projectName, static_cast<qint64>(project.id.value));
         m_catalogProjectScopeComboBox->setItemData(
             index, tr("%1 (Project #%2)").arg(projectName).arg(project.id.value), Qt::ToolTipRole);
         if (preferredProjectId.has_value() && project.id.value == preferredProjectId->value)
@@ -1570,14 +2669,6 @@ void MainWindow::changeCatalogFolderScope(int index)
 
     const std::optional<QString> previousScope = m_catalogFolderPath;
     const std::optional<core::catalog::ProjectId> previousProjectId = m_catalogProjectId;
-    if (!persistCurrentPhoto())
-    {
-        const QSignalBlocker blocker(m_catalogFolderScopeComboBox);
-        m_catalogFolderScopeComboBox->setCurrentIndex(
-            previousScope.has_value() ? m_catalogFolderScopeComboBox->findData(*previousScope) : 0);
-        return;
-    }
-
     core::client::CatalogPhotoPageRequest request;
     request.exactFolderPath = toClientFolderPath(requestedScope);
     request.inclusionFilter = m_catalogInclusionFilter;
@@ -1619,14 +2710,6 @@ void MainWindow::changeCatalogProjectScope(int index)
 
     const std::optional<core::catalog::ProjectId> previousProjectId = m_catalogProjectId;
     const std::optional<QString> previousFolderPath = m_catalogFolderPath;
-    if (!persistCurrentPhoto())
-    {
-        const QSignalBlocker blocker(m_catalogProjectScopeComboBox);
-        m_catalogProjectScopeComboBox->setCurrentIndex(
-            previousProjectId.has_value() ? m_catalogProjectScopeComboBox->findData(previousProjectId->value) : 0);
-        return;
-    }
-
     core::client::CatalogPhotoPageRequest request;
     request.projectId = toClientProjectId(requestedProjectId);
     request.inclusionFilter = m_catalogInclusionFilter;
@@ -1919,7 +3002,7 @@ void MainWindow::setSelectedPhotoCulling(core::client::CatalogCullingState state
     if (!preferredPhotoId.has_value())
     {
         (void)m_editorClient->clearEditorSelection();
-        m_developPanel->setEnabled(false);
+        m_developPanel->setAdjustmentControlsEnabled(false);
         m_developPanel->clearHistogram();
     }
     m_catalogWidget->setPhotos(facade::toCatalogPhotoRecords(refreshed.value().photos), preferredPhotoId);
@@ -2060,7 +3143,7 @@ void MainWindow::setSelectedPhotoInclusion(core::client::CatalogInclusionState s
     if (!preferredPhotoId.has_value())
     {
         (void)m_editorClient->clearEditorSelection();
-        m_developPanel->setEnabled(false);
+        m_developPanel->setAdjustmentControlsEnabled(false);
         m_developPanel->clearHistogram();
     }
     m_catalogWidget->setPhotos(facade::toCatalogPhotoRecords(refreshed.value().photos), preferredPhotoId);
@@ -2149,11 +3232,14 @@ bool MainWindow::loadCatalogPhotoPage(const core::client::CatalogPhotoPageReques
         statusBar()->showMessage(tr("Catalog page navigation failed."));
         return false;
     }
+    if (!releaseEditorSelectionForNavigation())
+    {
+        return false;
+    }
 
     m_catalogPhotoPage = result.value();
     m_catalogPhotoPageRequest = request;
-    (void)m_editorClient->clearEditorSelection();
-    m_developPanel->setEnabled(false);
+    m_developPanel->setAdjustmentControlsEnabled(false);
     m_developPanel->clearHistogram();
     m_catalogWidget->setPhotos(facade::toCatalogPhotoRecords(result.value().photos));
     updateCatalogPageActions();
@@ -2168,10 +3254,10 @@ bool MainWindow::loadCatalogPhotoPage(const core::client::CatalogPhotoPageReques
 
 // 목적: 현재 첫 record 이전의 Catalog photo page로 이동
 // 입력: 없음
-// 출력: dirty state 저장 후 이전 page 적용
+// 출력: Runtime-owned selection flush 성공 시 이전 page 적용
 void MainWindow::showPreviousCatalogPage()
 {
-    if (!m_catalogPhotoPage.has_value() || !m_catalogPhotoPage->previousCursor.has_value() || !persistCurrentPhoto())
+    if (!m_catalogPhotoPage.has_value() || !m_catalogPhotoPage->previousCursor.has_value())
     {
         return;
     }
@@ -2188,10 +3274,10 @@ void MainWindow::showPreviousCatalogPage()
 
 // 목적: 현재 마지막 record 다음의 Catalog photo page로 이동
 // 입력: 없음
-// 출력: dirty state 저장 후 다음 page 적용
+// 출력: Runtime-owned selection flush 성공 시 다음 page 적용
 void MainWindow::showNextCatalogPage()
 {
-    if (!m_catalogPhotoPage.has_value() || !m_catalogPhotoPage->nextCursor.has_value() || !persistCurrentPhoto())
+    if (!m_catalogPhotoPage.has_value() || !m_catalogPhotoPage->nextCursor.has_value())
     {
         return;
     }
@@ -2306,13 +3392,13 @@ void MainWindow::loadFolder(const QString& folderPath)
 void MainWindow::showSelectedEntry(const core::catalog::CatalogEntry& entry)
 {
     const core::orchestration::EditorState previousState = currentEditorState(*m_editorClient);
-    if (!persistCurrentPhoto())
+    if (!prepareEditorTransition())
     {
         m_catalogWidget->restoreEntrySelection(previousState.source.path);
         return;
     }
 
-    m_developPanel->setEnabled(false);
+    m_developPanel->setAdjustmentControlsEnabled(false);
     m_developPanel->clearHistogram();
     m_previewWidget->showMessage(tr("Loading preview..."));
     syncPreviewViewport(*m_previewPresentationClient, m_previewWidget->size());
@@ -2340,13 +3426,13 @@ void MainWindow::showSelectedCatalogPhoto(const core::catalog::CatalogPhotoRecor
         return;
     }
 
-    if (!persistCurrentPhoto())
+    if (!prepareEditorTransition())
     {
         m_catalogWidget->restorePhotoSelection(currentState.photo.photoId);
         return;
     }
 
-    m_developPanel->setEnabled(false);
+    m_developPanel->setAdjustmentControlsEnabled(false);
     m_developPanel->clearHistogram();
     m_previewWidget->showMessage(tr("Loading preview..."));
     syncPreviewViewport(*m_previewPresentationClient, m_previewWidget->size());
@@ -2369,6 +3455,8 @@ void MainWindow::showSelectedCatalogPhoto(const core::catalog::CatalogPhotoRecor
 // 출력: accepted source request를 inline pending 상태로 표시
 void MainWindow::acceptReplacement()
 {
+    if (!requireNoLocalDraft())
+        return;
     const core::orchestration::EditorState state = currentEditorState(*m_editorClient);
     if (!core::types::isValidPhotoId(state.photo.photoId) || !state.sourceResolution.canAcceptReplacement)
     {
@@ -2384,6 +3472,8 @@ void MainWindow::acceptReplacement()
 // 출력: 기존 dirty state 저장 후 accepted source request 표시
 void MainWindow::registerReplacementAsNew()
 {
+    if (!requireNoLocalDraft())
+        return;
     if (!persistCurrentPhoto())
     {
         return;
@@ -2404,6 +3494,8 @@ void MainWindow::registerReplacementAsNew()
 // 출력: file 선택 후 accepted relink request 표시
 void MainWindow::relinkSource()
 {
+    if (!requireNoLocalDraft())
+        return;
     const core::orchestration::EditorState state = currentEditorState(*m_editorClient);
     if (!core::types::isValidPhotoId(state.photo.photoId) || !state.sourceResolution.canRelinkSource)
     {
@@ -2568,13 +3660,15 @@ void MainWindow::saveCurrentPhoto()
 // 출력: 처리 가능한 선택 photo를 item별 output 목록으로 제공하는 modal export workflow 실행
 void MainWindow::exportCurrentPhoto()
 {
-    const core::orchestration::EditorState state = currentEditorState(*m_editorClient);
+    const core::client::EditorSnapshot snapshot = m_editorClient->editorSnapshot();
+    const core::orchestration::EditorState state = core::orchestration::fromClientEditorSnapshot(snapshot);
+    const std::optional<core::client::ExportRecipeSnapshot> recipe{{snapshot.params, snapshot.sourceFixedLocalMasks}};
     QVector<export_::ExportDialogSource> sources;
     const QString catalogPath = fromClientString(m_catalogSessionClient->catalogSnapshot().catalogPath);
     const QVector<core::catalog::CatalogPhotoRecord> selectedPhotos = m_catalogWidget->selectedPhotos();
     for (const core::catalog::CatalogPhotoRecord& photo : selectedPhotos)
     {
-        std::optional<export_::ExportDialogSource> source = makeCatalogExportSource(photo, state, catalogPath);
+        std::optional<export_::ExportDialogSource> source = makeCatalogExportSource(photo, state, catalogPath, recipe);
         if (source.has_value())
         {
             sources.push_back(std::move(*source));
@@ -2584,7 +3678,7 @@ void MainWindow::exportCurrentPhoto()
     const QVector<core::catalog::CatalogEntry> selectedEntries = m_catalogWidget->selectedEntries();
     for (const core::catalog::CatalogEntry& entry : selectedEntries)
     {
-        std::optional<export_::ExportDialogSource> source = makeFolderExportSource(entry, state, catalogPath);
+        std::optional<export_::ExportDialogSource> source = makeFolderExportSource(entry, state, catalogPath, recipe);
         if (source.has_value())
         {
             sources.push_back(std::move(*source));
@@ -2600,7 +3694,7 @@ void MainWindow::exportCurrentPhoto()
             statusBar()->showMessage(tr("Select an available photo before exporting."));
             return;
         }
-        sources.push_back({state.source, {}, state.params});
+        sources.push_back({state.source, catalogPath, {}, false, recipe});
     }
 
     export_::ExportDialog dialog(*m_exportClient,
@@ -2618,6 +3712,8 @@ void MainWindow::exportCurrentPhoto()
 // 출력: 저장 성공 또는 저장할 dirty state가 없으면 true
 bool MainWindow::persistCurrentPhoto()
 {
+    if (!requireNoLocalDraft())
+        return false;
     m_developPanel->finishActiveAdjustment();
     const core::orchestration::EditorState state = currentEditorState(*m_editorClient);
     if (!state.hasSelection || !core::types::isValidPhotoId(state.photo.photoId) || !state.dirty)
@@ -2629,7 +3725,7 @@ bool MainWindow::persistCurrentPhoto()
     if (saved.hasError())
     {
         LOG_WARN("catalog", "Unable to save GUI develop state: {}", saved.error().technicalMessage);
-        statusBar()->showMessage(tr("Develop settings were not saved."));
+        statusBar()->showMessage(persistenceFailureMessage(saved.error().code));
         return false;
     }
 
@@ -2639,11 +3735,48 @@ bool MainWindow::persistCurrentPhoto()
     return true;
 }
 
+// 목적: Editor 전환 전 진행 중 Adjustment를 끝내고 persistence mode별 책임 적용
+// 입력: 없음
+// 출력: Runtime 전환 command를 계속 호출할 수 있으면 true
+bool MainWindow::prepareEditorTransition()
+{
+    if (!finishLocalMasks())
+        return false;
+    m_developPanel->finishActiveAdjustment();
+    const core::client::EditorSnapshot snapshot = m_editorClient->editorSnapshot();
+    if (snapshot.persistenceMode == core::client::EditorPersistenceMode::AutoSave)
+    {
+        return true;
+    }
+    return persistCurrentPhoto();
+}
+
+// 목적: page navigation 전 Runtime-owned selection flush와 clear command 실행
+// 입력: 없음
+// 출력: selection이 해제됐거나 원래 없으면 true, flush 실패면 false
+bool MainWindow::releaseEditorSelectionForNavigation()
+{
+    if (!prepareEditorTransition())
+    {
+        return false;
+    }
+    const core::client::EditorResult cleared = m_editorClient->clearEditorSelection();
+    if (cleared.hasValue())
+    {
+        return true;
+    }
+    LOG_WARN("catalog", "Unable to release Editor selection for navigation: {}", cleared.error().technicalMessage);
+    statusBar()->showMessage(persistenceFailureMessage(cleared.error().code));
+    return false;
+}
+
 // 목적: catalog 전환 또는 window 종료 전에 dirty edit의 저장·폐기·취소 의사 확인
 // 입력: 없음
 // 출력: 호출자가 전환을 계속해도 되면 true
 bool MainWindow::confirmPendingSave()
 {
+    if (!finishLocalMasks())
+        return false;
     m_developPanel->finishActiveAdjustment();
     const core::orchestration::EditorState state = currentEditorState(*m_editorClient);
     if (!state.hasSelection || !core::types::isValidPhotoId(state.photo.photoId) || !state.dirty)
@@ -2704,10 +3837,13 @@ void MainWindow::openSettings()
                                     m_workerHealthClient,
                                     m_workerHealthEventSource,
                                     m_catalogStartupSettingsClient,
-                                    this);
+                                    this,
+                                    m_resourceSettingsClient);
     if (dialog.exec() == QDialog::Accepted)
     {
         m_developPanel->setAdjustmentControlStyle(dialog.adjustmentControlStyle());
+        m_workspace->setLayoutMode(dialog.workspaceLayoutMode());
+        m_workspace->setReduceMotionAndEffects(dialog.reduceMotionAndEffects());
     }
 }
 
@@ -2716,13 +3852,27 @@ void MainWindow::openSettings()
 // 출력: 없음
 void MainWindow::applyDevelopParams(const core::types::DevelopParams& params)
 {
-    syncPreviewViewport(*m_previewPresentationClient, m_previewWidget->size());
-    const core::client::EditorResult updated =
-        m_editorClient->updateDevelopParams({core::orchestration::toClientDevelopParams(params)});
-    if (updated.hasError())
+    if (m_presentingEditorSnapshot)
+        return;
+    if (!finishLocalMasks() || (m_cropAction->isChecked() && !finishCropEditing(true)))
     {
-        LOG_WARN("catalog", "Unable to update Develop parameters: {}", updated.error().technicalMessage);
+        m_presentingEditorSnapshot = true;
+        m_developPanel->setParams(
+            core::orchestration::fromClientDevelopParams(m_editorClient->editorSnapshot().params));
+        m_presentingEditorSnapshot = false;
+        return;
     }
+    syncPreviewViewport(*m_previewPresentationClient, m_previewWidget->size());
+    auto clientParams = core::orchestration::toClientDevelopParams(params);
+    const auto current = m_editorClient->editorSnapshot();
+    if (current.hasSelection)
+    {
+        clientParams.rightAngleRotation = current.params.rightAngleRotation;
+        clientParams.crop = current.params.crop;
+    }
+    const auto updated = m_editorClient->updateDevelopParams({clientParams});
+    if (updated.hasError())
+        presentEditorSnapshot(m_editorClient->editorSnapshot());
 }
 
 // 목적: 현재 사진의 연속 parameter 조작을 하나의 undo 단계로 시작
@@ -2730,11 +3880,17 @@ void MainWindow::applyDevelopParams(const core::types::DevelopParams& params)
 // 출력: 없음
 void MainWindow::beginDevelopAdjustment()
 {
-    const core::client::EditorResult started = m_editorClient->beginAdjustment();
-    if (started.hasError())
+    if (m_presentingEditorSnapshot)
+        return;
+    if (!finishLocalMasks() || (m_cropAction->isChecked() && !finishCropEditing(true)))
     {
-        LOG_WARN("catalog", "Unable to begin Develop Adjustment: {}", started.error().technicalMessage);
+        presentEditorSnapshot(m_editorClient->editorSnapshot());
+        return;
     }
+    const auto started = m_editorClient->beginAdjustment();
+    m_globalGestureStarted = started.hasValue();
+    if (started.hasError())
+        presentEditorSnapshot(m_editorClient->editorSnapshot());
 }
 
 // 목적: 현재 사진의 연속 parameter 조작을 완료하고 undo action 상태 갱신
@@ -2742,11 +3898,12 @@ void MainWindow::beginDevelopAdjustment()
 // 출력: 없음
 void MainWindow::finishDevelopAdjustment()
 {
-    const core::client::EditorResult finished = m_editorClient->endAdjustment();
+    if (!m_globalGestureStarted || m_presentingEditorSnapshot)
+        return;
+    m_globalGestureStarted = false;
+    const auto finished = m_editorClient->endAdjustment();
     if (finished.hasError())
-    {
-        LOG_WARN("catalog", "Unable to finish Develop Adjustment: {}", finished.error().technicalMessage);
-    }
+        presentEditorSnapshot(m_editorClient->editorSnapshot());
 }
 
 // 목적: 현재 사진의 마지막 develop parameter 변경을 undo
@@ -2754,13 +3911,15 @@ void MainWindow::finishDevelopAdjustment()
 // 출력: 없음
 void MainWindow::undoDevelopAdjustment()
 {
+    if (!requireNoLocalDraft())
+        return;
+    const auto current = m_editorClient->editorSnapshot();
     syncPreviewViewport(*m_previewPresentationClient, m_previewWidget->size());
-    const core::client::EditorResult state = m_editorClient->undoDevelop();
-
-    if (state.hasValue())
-    {
-        m_developPanel->setParams(core::orchestration::fromClientDevelopParams(state.value().params));
-    }
+    const auto result = m_editorRecipeClient
+                            ? m_editorRecipeClient->undoEditor({current.photoId, current.contentRevision})
+                            : m_editorClient->undoDevelop();
+    if (result.hasValue())
+        presentEditorSnapshot(result.value());
 }
 
 // 목적: 현재 사진의 마지막 undo된 develop parameter 변경을 redo
@@ -2768,13 +3927,15 @@ void MainWindow::undoDevelopAdjustment()
 // 출력: 없음
 void MainWindow::redoDevelopAdjustment()
 {
+    if (!requireNoLocalDraft())
+        return;
+    const auto current = m_editorClient->editorSnapshot();
     syncPreviewViewport(*m_previewPresentationClient, m_previewWidget->size());
-    const core::client::EditorResult state = m_editorClient->redoDevelop();
-
-    if (state.hasValue())
-    {
-        m_developPanel->setParams(core::orchestration::fromClientDevelopParams(state.value().params));
-    }
+    const auto result = m_editorRecipeClient
+                            ? m_editorRecipeClient->redoEditor({current.photoId, current.contentRevision})
+                            : m_editorClient->redoDevelop();
+    if (result.hasValue())
+        presentEditorSnapshot(result.value());
 }
 
 // 목적: Editor state 변경을 action 활성화와 source-blocked 안내에 반영
@@ -2791,7 +3952,7 @@ void MainWindow::updateEditorStateUi(const core::orchestration::EditorState& sta
         return;
     }
 
-    m_developPanel->setEnabled(false);
+    m_developPanel->setAdjustmentControlsEnabled(false);
     m_developPanel->clearHistogram();
     QString message = tr("Source is unavailable for processing.");
 
@@ -2827,17 +3988,96 @@ void MainWindow::updateEditorStateUi(const core::orchestration::EditorState& sta
     statusBar()->showMessage(message);
 }
 
+// 목적: Runtime-owned Develop persistence state를 지속적인 status label로 투영
+// 입력: snapshot: mode, Clean/Pending/Failed와 optional typed error
+// 출력: selection과 persistence state에 맞는 localized 상태 표시
+void MainWindow::updateEditorPersistenceUi(const core::client::EditorSnapshot& snapshot)
+{
+    if (snapshot.persistenceMode != core::client::EditorPersistenceMode::AutoSave || !snapshot.hasSelection)
+    {
+        m_persistenceLabel->hide();
+        m_persistenceLabel->clear();
+        m_persistenceLabel->setToolTip({});
+        return;
+    }
+
+    QString message;
+    switch (snapshot.persistenceState)
+    {
+    case core::client::EditorPersistenceState::Clean:
+        message = tr("All changes saved.");
+        break;
+    case core::client::EditorPersistenceState::Pending:
+        message = tr("Saving changes...");
+        break;
+    case core::client::EditorPersistenceState::Failed:
+        message =
+            persistenceFailureMessage(snapshot.persistenceError.has_value() ? snapshot.persistenceError->code
+                                                                            : core::client::ClientErrorCode::Unknown);
+        break;
+    }
+    m_persistenceLabel->setText(message);
+    m_persistenceLabel->setToolTip(message);
+    m_persistenceLabel->show();
+}
+
+// 목적: typed persistence error를 technical detail 없는 localized 재시도 문구로 변환
+// 입력: code: frontend-neutral ClientError category
+// 출력: 사용자가 원인과 explicit Save 재시도를 이해할 수 있는 문구
+QString MainWindow::persistenceFailureMessage(core::client::ClientErrorCode code) const
+{
+    switch (code)
+    {
+    case core::client::ClientErrorCode::NotFound:
+        return tr("Save failed because this photo is no longer in the catalog.");
+    case core::client::ClientErrorCode::PermissionDenied:
+        return tr("Save failed because the catalog is not writable. Press Ctrl+S to retry.");
+    case core::client::ClientErrorCode::DatabaseError:
+        return tr("Save failed because the catalog database is unavailable. Press Ctrl+S to retry.");
+    case core::client::ClientErrorCode::Conflict:
+        return tr("Save conflict detected. Review the photo and press Ctrl+S to retry.");
+    case core::client::ClientErrorCode::Cancelled:
+        return tr("Saving changes was cancelled. Press Ctrl+S to retry.");
+    case core::client::ClientErrorCode::Unknown:
+    case core::client::ClientErrorCode::InvalidArgument:
+    case core::client::ClientErrorCode::UnsupportedFormat:
+    case core::client::ClientErrorCode::ThumbnailUnavailable:
+    case core::client::ClientErrorCode::DecodeFailed:
+        return tr("Changes could not be saved. Press Ctrl+S to retry.");
+    }
+    return tr("Changes could not be saved. Press Ctrl+S to retry.");
+}
+
 // 목적: 현재 사진 state에 맞춰 Save, undo와 redo action 활성화 갱신
 // 입력: 없음
 // 출력: 없음
 void MainWindow::updateEditorActions()
 {
-    const core::orchestration::EditorState state = currentEditorState(*m_editorClient);
-    m_saveDevelopAction->setEnabled(state.hasSelection && core::types::isValidPhotoId(state.photo.photoId) &&
-                                    state.dirty);
-    m_exportAction->setEnabled(state.hasSelection && state.sourceProcessingAllowed && !state.source.path.isEmpty());
-    m_undoDevelopAction->setEnabled(state.hasSelection && state.canUndo);
-    m_redoDevelopAction->setEnabled(state.hasSelection && state.canRedo);
+    const auto current = m_editorClient->editorSnapshot();
+    const bool available = current.hasSelection && current.sourceProcessingAllowed && current.source;
+    const bool draft = current.localMaskDraft.has_value();
+    m_saveDevelopAction->setEnabled(current.hasSelection &&
+                                    core::types::isValidPhotoId(core::types::PhotoId{current.photoId.value}) &&
+                                    current.dirty && !draft);
+    m_exportAction->setEnabled(available);
+    m_undoDevelopAction->setEnabled(current.hasSelection && current.canUndo && !current.anyEditActive && !draft &&
+                                    (m_editorRecipeClient || current.legacyUndoSupported));
+    m_redoDevelopAction->setEnabled(current.hasSelection && current.canRedo && !current.anyEditActive && !draft &&
+                                    (m_editorRecipeClient || current.legacyRedoSupported));
+    m_cropAction->setEnabled(available);
+    m_rotateCounterclockwiseAction->setEnabled(available);
+    m_rotateClockwiseAction->setEnabled(available);
+    m_resetCropAction->setEnabled(
+        available &&
+        (m_previewWidget->isCropEditing() ||
+         !core::types::isFullNormalizedCrop(core::orchestration::fromClientDevelopParams(current.params).crop)));
+    if (m_localMaskAction)
+    {
+        const bool own = m_localMaskController && m_localMaskController->readiness().ownDraft;
+        m_localMaskAction->setEnabled(available && (!draft || own));
+        if (m_viewRole == EditorViewRole::Mask)
+            m_sourcePixelsAction->setEnabled(m_localMaskController->readiness().parentReady);
+    }
 }
 
 }  // namespace flexraw::ui::mainwindow

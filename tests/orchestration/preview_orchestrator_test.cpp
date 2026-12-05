@@ -4,9 +4,12 @@
 #include <utility>
 #include <vector>
 
+#include <QCryptographicHash>
+#include <QDateTime>
 #include <QDir>
 #include <QEventLoop>
 #include <QFile>
+#include <QFileInfo>
 #include <QSemaphore>
 #include <QTemporaryDir>
 #include <QThread>
@@ -16,6 +19,7 @@
 
 #include "compute_permit_pool.h"
 #include "export_pipeline.h"
+#include "preview_cache.h"
 #include "preview_orchestrator.h"
 #include "preview_pipeline.h"
 #include "test_application.h"
@@ -230,7 +234,7 @@ private:
     std::shared_ptr<CancellationProbe> m_probe;
 };
 
-TEST(PreviewPipelineTest, MatchesLocalPngExportForHslRecipeAtSameGeometry)
+TEST(PreviewPipelineTest, MatchesLocalPngExportForHslAndCropRecipe)
 {
     (void)test::application();
     QTemporaryDir directory;
@@ -246,10 +250,13 @@ TEST(PreviewPipelineTest, MatchesLocalPngExportForHslRecipeAtSameGeometry)
     request.params.hsl.channels[0] = {0.4F, -0.3F, 0.2F};
     request.params.hsl.channels[3] = {-0.5F, 0.2F, -0.1F};
     request.params.hsl.channels[7] = {0.2F, -0.1F, 0.3F};
+    request.params.crop = {0.2, 0.2, 0.8, 0.8};
     const types::CancellationSource cancellation;
     const auto frame = preview.render(request, PreviewTier::Thumbnail, cancellation.token());
     ASSERT_TRUE(frame.hasValue());
-    ASSERT_EQ(frame.value().image.size(), size);
+    ASSERT_EQ(frame.value().image.size(), QSize(23, 19));
+    ASSERT_TRUE(frame.value().sourceSize.has_value());
+    EXPECT_EQ(QSize(23, 19), *frame.value().sourceSize);
 
     ExportFileRequest exportRequest;
     exportRequest.source = request.source;
@@ -293,6 +300,80 @@ TEST(PreviewPipelineTest, StopsBeforeFilesystemAccessWhenAlreadyCancelled)
     EXPECT_EQ(types::ErrorCode::Cancelled, result.error().code);
 }
 
+TEST(PreviewPipelineTest, ReportsFullSourceGeometryAfterRotationAndCrop)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const QSize sourceSize{37, 29};
+    const QString imagePath = QDir(directory.path()).filePath(QStringLiteral("source-geometry.bmp"));
+    ASSERT_TRUE(createGradientBitmapFile(imagePath, sourceSize));
+    ComputePermitPool computePermitPool(1);
+    FilePreviewPipeline pipeline(QDir(directory.path()).filePath(QStringLiteral("cache")), computePermitPool);
+    PreviewRequest request = makeRasterRequest(imagePath, 1, 1);
+    request.targetSize = QSize{5, 5};
+    request.params.rightAngleRotation = types::RightAngleRotation::Clockwise90;
+    request.params.crop = {0.2, 0.2, 0.8, 0.8};
+    const types::CancellationSource cancellationSource;
+
+    const PreviewPipelineResult result = pipeline.render(request, PreviewTier::Thumbnail, cancellationSource.token());
+
+    ASSERT_TRUE(result.hasValue());
+    ASSERT_TRUE(result.value().sourceSize.has_value());
+    EXPECT_EQ(QSize(19, 23), *result.value().sourceSize);
+    EXPECT_LT(result.value().image.width(), result.value().sourceSize->width());
+    EXPECT_LT(result.value().image.height(), result.value().sourceSize->height());
+}
+
+TEST(PreviewPipelineTest, RendersExactBoundedDetailMatchingFullDevelopWithRotationCropAndHalo)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const QSize sourceSize{73, 61};
+    const QString imagePath = QDir(directory.path()).filePath(QStringLiteral("detail-source.bmp"));
+    ASSERT_TRUE(createGradientBitmapFile(imagePath, sourceSize));
+    ComputePermitPool computePermitPool(2);
+    FilePreviewPipeline pipeline(QDir(directory.path()).filePath(QStringLiteral("cache")), computePermitPool);
+    PreviewRequest fullRequest = makeRasterRequest(imagePath, 1, 1);
+    fullRequest.targetSize = sourceSize;
+    fullRequest.params.rightAngleRotation = types::RightAngleRotation::Clockwise90;
+    fullRequest.params.crop = {0.1, 0.15, 0.9, 0.85};
+    fullRequest.params.luminanceNoiseReduction = 0.4F;
+    fullRequest.params.clarity = 0.3F;
+    fullRequest.params.sharpeningAmount = 0.25F;
+    fullRequest.params.sharpeningRadius = 2.0F;
+    const types::CancellationSource cancellationSource;
+
+    const PreviewPipelineResult full = pipeline.render(fullRequest, PreviewTier::Thumbnail, cancellationSource.token());
+    ASSERT_TRUE(full.hasValue());
+    const PreviewDetailRegion region{5, 7, 17, 19};
+    ASSERT_GE(full.value().image.width(), static_cast<int>(region.x + region.width));
+    ASSERT_GE(full.value().image.height(), static_cast<int>(region.y + region.height));
+
+    PreviewRequest detailRequest = fullRequest;
+    detailRequest.targetSize = QSize{static_cast<int>(region.width), static_cast<int>(region.height)};
+    detailRequest.detailRegion = PreviewDetailRegion{region.x, region.y, region.width, region.height};
+    const PreviewPipelineResult detail =
+        pipeline.render(detailRequest, PreviewTier::Standard, cancellationSource.token());
+
+    ASSERT_TRUE(detail.hasValue());
+    ASSERT_EQ(QSize(static_cast<int>(region.width), static_cast<int>(region.height)), detail.value().image.size());
+    EXPECT_EQ(0U, detail.value().histogram.pixelCount);
+    EXPECT_EQ(0U, detail.value().clipping.pixelCount);
+    const QImage expected = full.value().image.copy(static_cast<int>(region.x),
+                                                    static_cast<int>(region.y),
+                                                    static_cast<int>(region.width),
+                                                    static_cast<int>(region.height));
+    const QImage actual = detail.value().image.convertToFormat(QImage::Format_RGBA8888);
+    ASSERT_EQ(expected.size(), actual.size());
+    for (int row = 0; row < expected.height(); ++row)
+    {
+        for (int column = 0; column < expected.width(); ++column)
+        {
+            EXPECT_EQ(expected.pixel(column, row), actual.pixel(column, row)) << column << "," << row;
+        }
+    }
+}
+
 TEST(PreviewPipelineTest, DownscalesInteractiveFrameAndSkipsAnalysis)
 {
     QTemporaryDir directory;
@@ -311,6 +392,7 @@ TEST(PreviewPipelineTest, DownscalesInteractiveFrameAndSkipsAnalysis)
     EXPECT_EQ(result.value().image.size(), QSize(1, 1));
     EXPECT_EQ(result.value().histogram.pixelCount, 0U);
     EXPECT_EQ(result.value().clipping.pixelCount, 0U);
+    EXPECT_TRUE(result.value().hardClippingMap.isEmpty());
     EXPECT_EQ(result.value().stats.analysisMs, 0);
     EXPECT_EQ(computePermitPool.snapshot().permitHighWater, 1);
 }
@@ -386,12 +468,16 @@ TEST(PreviewOrchestratorTest, RunsRasterPipelineOffThreadAndPublishesAnalyzedFra
     EXPECT_EQ(imagePath, frames.front().photo.transientKey);
     EXPECT_EQ(3U, frames.front().photo.developRevision);
     EXPECT_EQ(7U, frames.front().previewSequence);
-    EXPECT_EQ(PreviewTier::Thumbnail, frames.front().tier);
+    EXPECT_EQ(PreviewTier::Standard, frames.front().tier);
     EXPECT_EQ(QSize(2, 1), frames.front().image.size());
     EXPECT_EQ(QColor(Qt::blue), frames.front().image.pixelColor(0, 0));
     EXPECT_EQ(PreviewRenderMode::Final, frames.front().renderMode);
     EXPECT_EQ(2U, frames.front().histogram.pixelCount);
     EXPECT_EQ(2U, frames.front().clipping.pixelCount);
+    EXPECT_EQ(2, frames.front().hardClippingMap.width);
+    EXPECT_EQ(1, frames.front().hardClippingMap.height);
+    EXPECT_EQ(develop::HardClippingClass::Highlight, frames.front().hardClippingMap.classificationAt(0, 0));
+    EXPECT_EQ(develop::HardClippingClass::Highlight, frames.front().hardClippingMap.classificationAt(1, 0));
     EXPECT_GE(frames.front().stats.queueWaitMs, 0);
     EXPECT_GE(frames.front().stats.totalMs, 0);
 }
@@ -600,6 +686,181 @@ TEST(PreviewOrchestratorTest, RejectsAmbiguousCatalogAndTransientIdentity)
 
     ASSERT_TRUE(submitted.hasError());
     EXPECT_EQ(types::ErrorCode::InvalidArgument, submitted.error().code);
+}
+
+TEST(PreviewPipelineTest, KeepsExactCanonicalSamplingAcrossDiskMemoryAndInteractiveSources)
+{
+    (void)test::application();
+    QTemporaryDir directory;
+    const QString path = QDir(directory.path()).filePath(QStringLiteral("source.bmp"));
+    ASSERT_TRUE(createGradientBitmapFile(path, QSize{37, 29}));
+    const QImage image(path);
+    const QString root = QDir(directory.path()).filePath(QStringLiteral("cache"));
+    preview::PreviewCache cache(root);
+    const preview::PreviewSourceGrid grid{{101, 83}, {37, 29}, 1, true};
+    ASSERT_TRUE(
+        cache.store(path, preview::PreviewCacheTier::Standard, {37, 29}, image, QSize{101, 83}, grid).hasValue());
+    ComputePermitPool permits(1);
+    FilePreviewPipeline pipeline(root, permits);
+    auto request = makeRasterRequest(path, 1, 1);
+    request.source.kind = types::SupportedFileKind::Raw;
+    request.targetSize = {37, 29};
+    request.params.crop = {0.1, 0.2, 0.8, 0.9};
+    request.params.rightAngleRotation = types::RightAngleRotation::Clockwise90;
+    const types::CancellationSource cancellation;
+    const auto disk = pipeline.render(request, PreviewTier::Standard, cancellation.token());
+    ASSERT_TRUE(disk.hasValue()) << disk.error().message.toStdString();
+    ASSERT_TRUE(disk.value().samplingGeometry);
+    EXPECT_EQ(disk.value().samplingGeometry->canonicalFullGeometry, (types::PixelSize{83, 101}));
+    EXPECT_EQ(disk.value().samplingGeometry->frameRegion, (types::PixelRect{8, 20, 59, 71}));
+    EXPECT_EQ(disk.value().sourceSize, QSize(59, 71));
+    EXPECT_EQ(disk.value().image.size(), QSize(21, 27));
+    EXPECT_FALSE(disk.value().editableSourceGeometry);
+    const auto memory = pipeline.render(request, PreviewTier::Standard, cancellation.token());
+    ASSERT_TRUE(memory.hasValue());
+    EXPECT_TRUE(memory.value().stats.sourceCacheHit);
+    EXPECT_EQ(memory.value().image, disk.value().image);
+    EXPECT_EQ(memory.value().samplingGeometry, disk.value().samplingGeometry);
+    request.renderMode = PreviewRenderMode::Interactive;
+    const auto interactive = pipeline.render(request, PreviewTier::Standard, cancellation.token());
+    ASSERT_TRUE(interactive.hasValue());
+    EXPECT_EQ(interactive.value().samplingGeometry, disk.value().samplingGeometry);
+    EXPECT_EQ(interactive.value().image.size(), QSize(10, 13));
+    EXPECT_EQ(interactive.value().histogram.pixelCount, 0);
+    EXPECT_EQ(permits.snapshot().permitsInUse, 0);
+}
+
+// 목적: 작은 raster fixture의 기존 검증 baseline을 request context로 캡처
+// 입력: fixture locator
+// 출력: owner token/session과 실제 metadata/hash
+[[nodiscard]] PreviewSourceReadContext fixtureReadContext(const QString& path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+    {
+        return {};
+    }
+    const QFileInfo info(path);
+    return {
+        1,
+        QStringLiteral("fixture-session"),
+        path,
+        preview::capturePreviewSourceBinding(path,
+                                             {info.size(),
+                                              info.lastModified().toMSecsSinceEpoch(),
+                                              QCryptographicHash::hash(file.readAll(), QCryptographicHash::Sha256)})};
+}
+
+TEST(PreviewPipelineTest, CarriesBindingThroughFreshMemoryAndDiskWithoutPromotingUnboundPixels)
+{
+    (void)test::application();
+    QTemporaryDir directory;
+    const QString path = QDir(directory.path()).filePath(QStringLiteral("source.bmp"));
+    ASSERT_TRUE(createBitmapFile(path));
+    const QString root = QDir(directory.path()).filePath(QStringLiteral("cache"));
+    ComputePermitPool permits(1);
+    FilePreviewPipeline pipeline(root, permits);
+    auto request = makeRasterRequest(path, 1, 1);
+    const types::CancellationSource cancellation;
+    const auto unbound = pipeline.render(request, PreviewTier::Thumbnail, cancellation.token());
+    ASSERT_TRUE(unbound.hasValue());
+    EXPECT_FALSE(unbound.value().sourceBinding);
+    request.sourceReadContext = fixtureReadContext(path);
+    ASSERT_TRUE(request.sourceReadContext->binding);
+    const auto fresh = pipeline.render(request, PreviewTier::Thumbnail, cancellation.token());
+    ASSERT_TRUE(fresh.hasValue()) << fresh.error().message.toStdString();
+    EXPECT_FALSE(fresh.value().stats.sourceCacheHit);
+    EXPECT_EQ(fresh.value().image, unbound.value().image);
+    EXPECT_EQ(fresh.value().sourceBinding, request.sourceReadContext->binding);
+    const auto memory = pipeline.render(request, PreviewTier::Thumbnail, cancellation.token());
+    ASSERT_TRUE(memory.hasValue());
+    EXPECT_TRUE(memory.value().stats.sourceCacheHit);
+    EXPECT_EQ(memory.value().sourceBinding, fresh.value().sourceBinding);
+    FilePreviewPipeline reloaded(root, permits);
+    const auto disk = reloaded.render(request, PreviewTier::Thumbnail, cancellation.token());
+    ASSERT_TRUE(disk.hasValue());
+    EXPECT_TRUE(disk.value().stats.sourceCacheHit);
+    EXPECT_EQ(disk.value().sourceBinding, fresh.value().sourceBinding);
+    EXPECT_EQ(disk.value().image, fresh.value().image);
+    EXPECT_FALSE(disk.value().editableSourceGeometry);
+    EXPECT_EQ(permits.snapshot().permitsInUse, 0);
+}
+
+TEST(PreviewPipelineTest, RejectsChangedSourceAndInvalidContextBeforeDetailDecode)
+{
+    (void)test::application();
+    QTemporaryDir directory;
+    const QString path = QDir(directory.path()).filePath(QStringLiteral("source.bmp"));
+    ASSERT_TRUE(createBitmapFile(path));
+    ComputePermitPool permits(1);
+    FilePreviewPipeline pipeline(directory.path(), permits);
+    auto request = makeRasterRequest(path, 1, 1);
+    request.sourceReadContext = fixtureReadContext(path);
+    request.detailRegion = PreviewDetailRegion{0, 0, 1, 1};
+    const types::CancellationSource cancellation;
+    const auto valid = pipeline.render(request, PreviewTier::Thumbnail, cancellation.token());
+    ASSERT_TRUE(valid.hasValue());
+    EXPECT_EQ(valid.value().sourceBinding, request.sourceReadContext->binding);
+    request.sourceReadContext->bindingToken = 0;
+    const auto invalid = pipeline.render(request, PreviewTier::Thumbnail, cancellation.token());
+    ASSERT_TRUE(invalid.hasError());
+    EXPECT_EQ(invalid.error().code, types::ErrorCode::InvalidArgument);
+    request.sourceReadContext->bindingToken = 1;
+    QFile file(path);
+    ASSERT_TRUE(file.open(QIODevice::Append));
+    ASSERT_EQ(file.write("changed"), 7);
+    file.close();
+    const auto changed = pipeline.render(request, PreviewTier::Thumbnail, cancellation.token());
+    ASSERT_TRUE(changed.hasError());
+    EXPECT_EQ(changed.error().code, types::ErrorCode::Conflict);
+    EXPECT_EQ(permits.snapshot().permitsInUse, 0);
+}
+
+TEST(PreviewPipelineTest, NativeToolDetailMatchesUncroppedPixelsOutsideCommittedCropAndAtBottomRight)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const QString path = QDir(directory.path()).filePath(QStringLiteral("tool-detail.bmp"));
+    ASSERT_TRUE(createGradientBitmapFile(path, QSize{96, 72}));
+    ComputePermitPool permits(1);
+    FilePreviewPipeline pipeline(QDir(directory.path()).filePath(QStringLiteral("cache")), permits);
+    auto fullRequest = makeRasterRequest(path, 1, 1);
+    fullRequest.targetSize = {96, 96};
+    fullRequest.params.rightAngleRotation = types::RightAngleRotation::Clockwise90;
+    fullRequest.params.luminanceNoiseReduction = 0.4F;
+    fullRequest.params.clarity = 0.3F;
+    fullRequest.params.sharpeningAmount = 0.25F;
+    fullRequest.params.sharpeningRadius = 2.0F;
+    fullRequest.sourceReadContext = fixtureReadContext(path);
+    const types::CancellationSource cancellation;
+    const auto full = pipeline.render(fullRequest, PreviewTier::Thumbnail, cancellation.token());
+    ASSERT_TRUE(full.hasValue());
+    ASSERT_EQ(full.value().image.size(), QSize(72, 96));
+    auto committed = fullRequest.params;
+    committed.crop = {0.25, 0.25, 0.75, 0.75};
+    for (const PreviewDetailRegion region : {PreviewDetailRegion{0, 0, 6, 7}, {66, 89, 6, 7}})
+    {
+        auto detailRequest = fullRequest;
+        detailRequest.params = committed;
+        detailRequest.params.crop = {};
+        detailRequest.role = client::PreviewFrameRole::Detail;
+        detailRequest.targetSize = {static_cast<int>(region.width), static_cast<int>(region.height)};
+        detailRequest.detailRegion = region;
+        const auto detail = pipeline.render(detailRequest, PreviewTier::Standard, cancellation.token());
+        ASSERT_TRUE(detail.hasValue());
+        ASSERT_TRUE(detail.value().samplingGeometry);
+        EXPECT_EQ(detail.value().samplingGeometry->frameRegion,
+                  (types::PixelRect{region.x, region.y, region.width, region.height}));
+        EXPECT_EQ(detail.value().sourceSize, QSize(72, 96));
+        const auto expected = full.value().image.copy(static_cast<int>(region.x),
+                                                      static_cast<int>(region.y),
+                                                      static_cast<int>(region.width),
+                                                      static_cast<int>(region.height));
+        EXPECT_EQ(detail.value().image.convertToFormat(QImage::Format_RGBA8888), expected);
+        EXPECT_EQ(detail.value().sourceBinding, fullRequest.sourceReadContext->binding);
+    }
+    EXPECT_EQ(committed.crop, (types::NormalizedCrop{0.25, 0.25, 0.75, 0.75}));
+    EXPECT_EQ(permits.snapshot().permitsInUse, 0);
 }
 
 }  // namespace

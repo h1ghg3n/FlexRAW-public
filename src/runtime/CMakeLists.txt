@@ -7,6 +7,10 @@ target_sources(flexraw_product_runtime PRIVATE
     product_export_client_adapter.h
     product_runtime.cpp
     product_runtime.h
+    runtime_preview_resources.cpp
+    runtime_preview_resources.h
+    runtime_resource_settings.cpp
+    runtime_resource_settings.h
 )
 
 target_include_directories(flexraw_product_runtime PUBLIC

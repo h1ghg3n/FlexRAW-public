@@ -133,7 +133,7 @@ TEST(PngExportPortableTest, PublishesCompleteArtifactAndRemovesTemporaryDirector
     EncodedPng8 encoded = encodeFixture({255, 0, 0, 255}, 1, 1, 4);
     const std::vector<std::uint8_t> expected(encoded.bytes().begin(), encoded.bytes().end());
 
-    PngArtifactPublishResult result = publishPngArtifactNoReplace(std::move(encoded), output);
+    PngArtifactPublishResult result = publishPngArtifactNoReplace(encoded, output);
 
     ASSERT_TRUE(result.hasValue());
     EXPECT_EQ(std::filesystem::absolute(output).lexically_normal(), result.value().path);
@@ -155,7 +155,7 @@ TEST(PngExportPortableTest, PreservesExistingOutputAndCleansTemporaryState)
     }
     EncodedPng8 encoded = encodeFixture({0, 0, 255, 255}, 1, 1, 4);
 
-    const PngArtifactPublishResult result = publishPngArtifactNoReplace(std::move(encoded), output);
+    const PngArtifactPublishResult result = publishPngArtifactNoReplace(encoded, output);
 
     ASSERT_TRUE(result.hasError());
     EXPECT_EQ(PngArtifactPublishErrorCode::OutputExists, result.error().code);
@@ -171,12 +171,80 @@ TEST(PngExportPortableTest, RejectsMissingParentWithoutCreatingFinalArtifact)
     const std::filesystem::path output = directory.path() / "missing" / "result.png";
     EncodedPng8 encoded = encodeFixture({0, 0, 0, 255}, 1, 1, 4);
 
-    const PngArtifactPublishResult result = publishPngArtifactNoReplace(std::move(encoded), output);
+    const PngArtifactPublishResult result = publishPngArtifactNoReplace(encoded, output);
 
     ASSERT_TRUE(result.hasError());
     EXPECT_EQ(PngArtifactPublishErrorCode::ParentNotFound, result.error().code);
     EXPECT_FALSE(std::filesystem::exists(output));
     EXPECT_EQ(0U, temporaryEntryCount(directory.path()));
+}
+
+TEST(PngExportPortableTest, RetriesSameOwnerAfterPublicationFailureWithoutConsumingBytes)
+{
+    TemporaryDirectory directory;
+    ASSERT_FALSE(directory.path().empty());
+    const std::filesystem::path collision = directory.path() / "sentinel.png";
+    {
+        std::ofstream stream(collision, std::ios::binary);
+        stream << "sentinel";
+    }
+    const std::vector<std::uint8_t> pixels{255, 0, 0, 64, 0, 255, 0, 192};
+    const EncodedPng8 encoded = encodeFixture(pixels, 2, 1, 8);
+    const auto* const originalStorage = encoded.bytes().data();
+    const std::vector<std::uint8_t> expected(encoded.bytes().begin(), encoded.bytes().end());
+
+    const PngArtifactPublishResult rejected = publishPngArtifactNoReplace(encoded, collision);
+    ASSERT_TRUE(rejected.hasError());
+    EXPECT_EQ(PngArtifactPublishErrorCode::OutputExists, rejected.error().code);
+    EXPECT_EQ(0U, temporaryEntryCount(directory.path()));
+
+    const std::filesystem::path output = directory.path() / "retry.png";
+    const PngArtifactPublishResult published = publishPngArtifactNoReplace(encoded, output);
+    ASSERT_TRUE(published.hasValue());
+    EXPECT_EQ(originalStorage, encoded.bytes().data());
+    EXPECT_EQ(expected, std::vector<std::uint8_t>(encoded.bytes().begin(), encoded.bytes().end()));
+    EXPECT_EQ(pixels, decodeFixture(encoded));
+    EXPECT_EQ(0U, temporaryEntryCount(directory.path()));
+    std::ifstream sentinel(collision, std::ios::binary);
+    EXPECT_EQ("sentinel", std::string(std::istreambuf_iterator<char>(sentinel), std::istreambuf_iterator<char>()));
+
+    png_image decoded{};
+    decoded.version = PNG_IMAGE_VERSION;
+    ASSERT_NE(0, png_image_begin_read_from_file(&decoded, output.string().c_str()));
+    decoded.format = PNG_FORMAT_RGBA;
+    std::vector<std::uint8_t> actual(PNG_IMAGE_SIZE(decoded));
+    const int readResult = png_image_finish_read(&decoded, nullptr, actual.data(), 0, nullptr);
+    EXPECT_EQ(2U, decoded.width);
+    EXPECT_EQ(1U, decoded.height);
+    png_image_free(&decoded);
+    ASSERT_NE(0, readResult);
+    EXPECT_EQ(pixels, actual);
+}
+
+TEST(PngExportPortableTest, PublishesUnicodePathAndPreservesItOnCollision)
+{
+    TemporaryDirectory directory;
+    ASSERT_FALSE(directory.path().empty());
+    const std::filesystem::path parent = directory.path() / std::filesystem::path(u8"사진 폴더");
+    ASSERT_TRUE(std::filesystem::create_directory(parent));
+    const std::filesystem::path output = parent / std::filesystem::path(u8"보정 결과.png");
+    const EncodedPng8 encoded = encodeFixture({255, 0, 0, 255, 0, 255, 0, 128}, 2, 1, 8);
+    const std::vector<std::uint8_t> expected(encoded.bytes().begin(), encoded.bytes().end());
+
+    const auto published = publishPngArtifactNoReplace(encoded, output);
+    ASSERT_TRUE(published.hasValue()) << static_cast<int>(published.error().code);
+    EXPECT_EQ(std::filesystem::absolute(output), published.value().path);
+    EXPECT_EQ(2U, published.value().width);
+    EXPECT_EQ(1U, published.value().height);
+    const auto collision = publishPngArtifactNoReplace(encoded, output);
+    ASSERT_TRUE(collision.hasError());
+    EXPECT_EQ(PngArtifactPublishErrorCode::OutputExists, collision.error().code);
+    std::ifstream stored(output, std::ios::binary);
+    ASSERT_TRUE(stored.is_open());
+    const std::vector<std::uint8_t> actual{std::istreambuf_iterator<char>(stored), std::istreambuf_iterator<char>()};
+    EXPECT_EQ(expected, actual);
+    EXPECT_EQ(expected, std::vector<std::uint8_t>(encoded.bytes().begin(), encoded.bytes().end()));
+    EXPECT_EQ(1, std::distance(std::filesystem::directory_iterator(parent), std::filesystem::directory_iterator()));
 }
 
 }  // namespace

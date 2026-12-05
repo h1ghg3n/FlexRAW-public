@@ -5,7 +5,7 @@
 
 #include <QFileInfo>
 
-#include "develop_qt_adapter.h"
+#include "develop_geometry_qt_adapter.h"
 #include "develop_validation_adapter.h"
 #include "export.h"
 #include "export_qt_adapter.h"
@@ -104,7 +104,7 @@ ResolvedRenderPipelineResult ResolvedRenderPipeline::execute(const ResolvedRende
 
     const measurement::StageTimer developTimer;
     const develop::DevelopImageResult developedImage =
-        develop::qt_adapter::apply(sourceImage.value(), validatedParams.value());
+        geometry::qt_adapter::applyDevelopGeometry(sourceImage.value(), validatedParams.value());
     stats.developNanoseconds = developTimer.elapsedNanoseconds();
     if (developedImage.hasError())
     {

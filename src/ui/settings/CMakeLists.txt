@@ -9,6 +9,8 @@ target_sources(flexraw_ui_settings PRIVATE
     export_defaults_page.h
     general_settings_page.cpp
     general_settings_page.h
+    performance_settings_page.cpp
+    performance_settings_page.h
     qt_catalog_startup_settings_adapter.cpp
     qt_catalog_startup_settings_adapter.h
     qt_export_settings_adapter.cpp
