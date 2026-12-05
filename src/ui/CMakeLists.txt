@@ -7,7 +7,7 @@ find_package(lcms2 CONFIG REQUIRED)
 add_subdirectory(catalog)
 add_subdirectory(editor)
 add_subdirectory(settings)
-add_subdirectory(cli)
+add_subdirectory(console)
 add_subdirectory(facade)
 add_subdirectory(export)
 add_subdirectory(mainwindow)
@@ -18,7 +18,7 @@ target_link_libraries(flexraw_ui INTERFACE
     flexraw_ui_catalog
     flexraw_ui_editor
     flexraw_ui_settings
-    flexraw_ui_cli
+    flexraw_ui_console
     flexraw_ui_facade
     flexraw_ui_export
     flexraw_core

@@ -12,7 +12,9 @@
 #include <QSqlError>
 #include <QSqlQuery>
 
+#include "catalog_local_mask_codec.h"
 #include "catalog_preset_repository.h"
+#include "local_mask_document.h"
 #include "source_binding.h"
 
 namespace flexraw::core::catalog
@@ -105,23 +107,126 @@ namespace
     return true;
 }
 
+// 목적: normalized crop을 stable edge 이름의 JSON object로 저장
+// 입력: crop: 검증된 canonical crop edge
+// 출력: left/top/right/bottom field를 가진 JSON object
+[[nodiscard]] QJsonObject serializeCrop(const types::NormalizedCrop& crop)
+{
+    return {{QStringLiteral("left"), crop.left},
+            {QStringLiteral("top"), crop.top},
+            {QStringLiteral("right"), crop.right},
+            {QStringLiteral("bottom"), crop.bottom}};
+}
+
+// 목적: 선택적 crop JSON을 전체 검증한 뒤 Develop parameter에 반영
+// 입력: value: 누락 가능한 crop object, crop: 성공 시 반영할 normalized edge
+// 출력: legacy 누락 또는 유효한 crop이면 true
+[[nodiscard]] bool deserializeCrop(const QJsonValue& value, types::NormalizedCrop& crop)
+{
+    if (value.isUndefined())
+    {
+        return true;
+    }
+    if (!value.isObject())
+    {
+        return false;
+    }
+    const QJsonObject object = value.toObject();
+    if (object.size() != 4 || !object.value(QStringLiteral("left")).isDouble() ||
+        !object.value(QStringLiteral("top")).isDouble() || !object.value(QStringLiteral("right")).isDouble() ||
+        !object.value(QStringLiteral("bottom")).isDouble())
+    {
+        return false;
+    }
+    const types::NormalizedCrop decoded{
+        object.value(QStringLiteral("left")).toDouble(),
+        object.value(QStringLiteral("top")).toDouble(),
+        object.value(QStringLiteral("right")).toDouble(),
+        object.value(QStringLiteral("bottom")).toDouble(),
+    };
+    if (!types::isValidNormalizedCrop(decoded))
+    {
+        return false;
+    }
+    crop = decoded;
+    return true;
+}
+
+// 목적: right-angle rotation을 stable Catalog JSON text로 변환
+// 입력: rotation: 검증된 user rotation 값
+// 출력: none/clockwise_90/rotate_180/counterclockwise_90 중 하나
+[[nodiscard]] QString serializeRightAngleRotation(const types::RightAngleRotation rotation)
+{
+    switch (rotation)
+    {
+    case types::RightAngleRotation::None:
+        return QStringLiteral("none");
+    case types::RightAngleRotation::Clockwise90:
+        return QStringLiteral("clockwise_90");
+    case types::RightAngleRotation::Rotate180:
+        return QStringLiteral("rotate_180");
+    case types::RightAngleRotation::CounterClockwise90:
+        return QStringLiteral("counterclockwise_90");
+    }
+    return {};
+}
+
+// 목적: 선택적 Catalog JSON text에서 right-angle rotation 복원
+// 입력: value: 누락 가능한 rotation text, rotation: 성공 시 반영할 값
+// 출력: legacy 누락 또는 알려진 rotation이면 true
+[[nodiscard]] bool deserializeRightAngleRotation(const QJsonValue& value, types::RightAngleRotation& rotation)
+{
+    if (value.isUndefined())
+    {
+        return true;
+    }
+    if (!value.isString())
+    {
+        return false;
+    }
+    const QString encoded = value.toString();
+    if (encoded == QStringLiteral("none"))
+    {
+        rotation = types::RightAngleRotation::None;
+    }
+    else if (encoded == QStringLiteral("clockwise_90"))
+    {
+        rotation = types::RightAngleRotation::Clockwise90;
+    }
+    else if (encoded == QStringLiteral("rotate_180"))
+    {
+        rotation = types::RightAngleRotation::Rotate180;
+    }
+    else if (encoded == QStringLiteral("counterclockwise_90"))
+    {
+        rotation = types::RightAngleRotation::CounterClockwise90;
+    }
+    else
+    {
+        return false;
+    }
+    return true;
+}
+
 // 목적: 저장 가능한 develop parameter 범위와 유한값 여부 확인
 // 입력: params: 검증할 develop parameter 값
 // 출력: 모든 parameter가 처리 가능한 범위면 true
 [[nodiscard]] bool isValidDevelopParams(const types::DevelopParams& params)
 {
-    return isValidHsl(params.hsl) && std::isfinite(params.exposureEv) && std::isfinite(params.contrast) &&
-           std::isfinite(params.highlights) && std::isfinite(params.shadows) && std::isfinite(params.whites) &&
-           std::isfinite(params.blacks) && std::isfinite(params.saturation) && std::isfinite(params.vibrance) &&
-           std::isfinite(params.whiteBalanceTemperatureKelvin) && std::isfinite(params.whiteBalanceTint) &&
-           std::isfinite(params.clarity) && std::isfinite(params.dehaze) && std::isfinite(params.sharpeningAmount) &&
-           std::isfinite(params.sharpeningRadius) && std::isfinite(params.sharpeningDetail) &&
-           std::isfinite(params.sharpeningMasking) && std::isfinite(params.luminanceNoiseReduction) &&
-           std::isfinite(params.colorNoiseReduction) && std::isfinite(params.toneCurveShadows) &&
-           std::isfinite(params.toneCurveDarks) && std::isfinite(params.toneCurveLights) &&
-           std::isfinite(params.toneCurveHighlights) && std::isfinite(params.pointCurveBlack) &&
-           std::isfinite(params.pointCurveShadows) && std::isfinite(params.pointCurveMidtones) &&
-           std::isfinite(params.pointCurveHighlights) && std::isfinite(params.pointCurveWhite) &&
+    return isValidHsl(params.hsl) && types::isValidRightAngleRotation(params.rightAngleRotation) &&
+           types::isValidNormalizedCrop(params.crop) && std::isfinite(params.exposureEv) &&
+           std::isfinite(params.contrast) && std::isfinite(params.highlights) && std::isfinite(params.shadows) &&
+           std::isfinite(params.whites) && std::isfinite(params.blacks) && std::isfinite(params.saturation) &&
+           std::isfinite(params.vibrance) && std::isfinite(params.whiteBalanceTemperatureKelvin) &&
+           std::isfinite(params.whiteBalanceTint) && std::isfinite(params.clarity) && std::isfinite(params.dehaze) &&
+           std::isfinite(params.sharpeningAmount) && std::isfinite(params.sharpeningRadius) &&
+           std::isfinite(params.sharpeningDetail) && std::isfinite(params.sharpeningMasking) &&
+           std::isfinite(params.luminanceNoiseReduction) && std::isfinite(params.colorNoiseReduction) &&
+           std::isfinite(params.toneCurveShadows) && std::isfinite(params.toneCurveDarks) &&
+           std::isfinite(params.toneCurveLights) && std::isfinite(params.toneCurveHighlights) &&
+           std::isfinite(params.pointCurveBlack) && std::isfinite(params.pointCurveShadows) &&
+           std::isfinite(params.pointCurveMidtones) && std::isfinite(params.pointCurveHighlights) &&
+           std::isfinite(params.pointCurveWhite) &&
            (params.whiteBalanceMode == types::WhiteBalanceMode::AsShot ||
             params.whiteBalanceMode == types::WhiteBalanceMode::Custom) &&
            params.contrast >= -1.0F && params.contrast <= 1.0F && params.highlights >= -1.0F &&
@@ -160,6 +265,8 @@ namespace
         {QStringLiteral("saturation"), params.saturation},
         {QStringLiteral("vibrance"), params.vibrance},
         {QStringLiteral("hsl"), serializeHsl(params.hsl)},
+        {QStringLiteral("rightAngleRotation"), serializeRightAngleRotation(params.rightAngleRotation)},
+        {QStringLiteral("crop"), serializeCrop(params.crop)},
         {QStringLiteral("whiteBalanceMode"),
          params.whiteBalanceMode == types::WhiteBalanceMode::AsShot ? QStringLiteral("asShot")
                                                                     : QStringLiteral("custom")},
@@ -226,6 +333,16 @@ namespace
     {
         return types::Result<types::DevelopParams, types::CoreError>::failure(
             makeDatabaseError(QStringLiteral("Catalog HSL parameter JSON is invalid.")));
+    }
+    if (!deserializeRightAngleRotation(object.value(QStringLiteral("rightAngleRotation")), params.rightAngleRotation))
+    {
+        return types::Result<types::DevelopParams, types::CoreError>::failure(
+            makeDatabaseError(QStringLiteral("Catalog right-angle rotation JSON is invalid.")));
+    }
+    if (!deserializeCrop(object.value(QStringLiteral("crop")), params.crop))
+    {
+        return types::Result<types::DevelopParams, types::CoreError>::failure(
+            makeDatabaseError(QStringLiteral("Catalog crop parameter JSON is invalid.")));
     }
     params.exposureEv = static_cast<float>(object.value(QStringLiteral("exposureEv")).toDouble());
     params.contrast = static_cast<float>(object.value(QStringLiteral("contrast")).toDouble());
@@ -470,42 +587,139 @@ namespace
 // 출력: 초기화된 CatalogDevelopRepository 객체
 CatalogDevelopRepository::CatalogDevelopRepository(CatalogDatabase& database) : m_database(database) {}
 
+// 목적: global/local recipe와 persisted revision을 동일 row에서 복원
+// 입력: photoId: catalog-local identity
+// 출력: 전체 state 또는 malformed/unsupported/database 오류
+CatalogDevelopRecipeStateResult CatalogDevelopRepository::loadRecipeState(types::PhotoId photoId) const
+{
+    const auto photo = requirePhoto(m_database.m_database, photoId);
+    if (photo.hasError())
+    {
+        return CatalogDevelopRecipeStateResult::failure(photo.error());
+    }
+    QSqlQuery query(m_database.m_database);
+    query.prepare(
+        QStringLiteral("SELECT params_json, local_masks_json, revision FROM develop_params WHERE photo_id = :photoId"));
+    query.bindValue(QStringLiteral(":photoId"), photoId.value);
+    if (!query.exec())
+    {
+        return CatalogDevelopRecipeStateResult::failure(makeDatabaseError(
+            QStringLiteral("Unable to load catalog develop state: %1").arg(query.lastError().text())));
+    }
+    if (!query.next())
+    {
+        return CatalogDevelopRecipeStateResult::success(std::nullopt);
+    }
+    const auto params = deserializeDevelopParams(query.value(0).toString());
+    const auto local = decodeLocalMaskDocument(query.value(1).toString());
+    bool validRevision = false;
+    const qint64 revision = query.value(2).toLongLong(&validRevision);
+    if (params.hasError())
+    {
+        return CatalogDevelopRecipeStateResult::failure(params.error());
+    }
+    if (local.hasError())
+    {
+        return CatalogDevelopRecipeStateResult::failure(local.error());
+    }
+    if (!validRevision || revision <= 0)
+    {
+        return CatalogDevelopRecipeStateResult::failure(
+            makeDatabaseError(QStringLiteral("Catalog develop revision is invalid.")));
+    }
+    return CatalogDevelopRecipeStateResult::success(
+        CatalogDevelopRecipeState{{params.value(), local.value()}, static_cast<types::DevelopRevision>(revision)});
+}
+
+// 목적: global/local JSON과 revision을 한 optimistic CAS 문장으로 저장
+// 입력: photoId/recipe: 저장 값, expectedRevision: 전체 recipe baseline
+// 출력: 함께 저장된 state 또는 기존 typed validation/conflict/database 오류
+CatalogDevelopRecipeSaveResult CatalogDevelopRepository::saveRecipeState(types::PhotoId photoId,
+                                                                         const types::DevelopRecipe& recipe,
+                                                                         types::DevelopRevision expectedRevision)
+{
+    if (!isValidDevelopParams(recipe.params) ||
+        develop::findLocalMaskDocumentValidationIssue(recipe.localMasks).has_value() ||
+        expectedRevision >= static_cast<types::DevelopRevision>(std::numeric_limits<qint64>::max()))
+    {
+        return CatalogDevelopRecipeSaveResult::failure(
+            {types::ErrorCode::InvalidArgument, QStringLiteral("Develop recipe or expected revision is invalid.")});
+    }
+    const auto photo = requirePhoto(m_database.m_database, photoId);
+    if (photo.hasError())
+    {
+        return CatalogDevelopRecipeSaveResult::failure(photo.error());
+    }
+    const auto localJson = encodeLocalMaskDocument(recipe.localMasks);
+    if (localJson.hasError())
+    {
+        return CatalogDevelopRecipeSaveResult::failure(localJson.error());
+    }
+    QSqlQuery query(m_database.m_database);
+    if (expectedRevision == 0)
+    {
+        query.prepare(QStringLiteral(
+            "INSERT INTO develop_params (photo_id, params_json, local_masks_json, updated_at_ms, revision) "
+            "VALUES (:photoId, :params, :local, :updatedAtMs, 1) ON CONFLICT(photo_id) DO NOTHING"));
+    }
+    else
+    {
+        query.prepare(QStringLiteral("UPDATE develop_params SET params_json = :params, local_masks_json = :local, "
+                                     "updated_at_ms = :updatedAtMs, revision = revision + 1 WHERE photo_id = :photoId "
+                                     "AND revision = :expectedRevision"));
+        query.bindValue(QStringLiteral(":expectedRevision"), static_cast<qint64>(expectedRevision));
+    }
+    query.bindValue(QStringLiteral(":photoId"), photoId.value);
+    query.bindValue(QStringLiteral(":params"), serializeDevelopParams(recipe.params));
+    query.bindValue(QStringLiteral(":local"), localJson.value());
+    query.bindValue(QStringLiteral(":updatedAtMs"), QDateTime::currentMSecsSinceEpoch());
+    if (!query.exec())
+    {
+        return CatalogDevelopRecipeSaveResult::failure(makeDatabaseError(
+            QStringLiteral("Unable to save catalog develop state: %1").arg(query.lastError().text())));
+    }
+    if (query.numRowsAffected() != 1)
+    {
+        return CatalogDevelopRecipeSaveResult::failure(
+            makeConflictError(QStringLiteral("Catalog develop state changed after the caller loaded it.")));
+    }
+    return CatalogDevelopRecipeSaveResult::success({recipe, expectedRevision + 1});
+}
+
+// 목적: 명시적 global patch에서 현재 local document를 보존하며 CAS 실행
+// 입력: photoId/params와 caller의 전체 persisted revision
+// 출력: local 내용이 누락되지 않은 저장 결과
+CatalogDevelopRecipeSaveResult CatalogDevelopRepository::patchGlobalParams(types::PhotoId photoId,
+                                                                           const types::DevelopParams& params,
+                                                                           types::DevelopRevision expectedRevision)
+{
+    if (!isValidDevelopParams(params))
+    {
+        return CatalogDevelopRecipeSaveResult::failure(
+            {types::ErrorCode::InvalidArgument, QStringLiteral("Develop parameters are invalid.")});
+    }
+    const auto current = loadRecipeState(photoId);
+    if (current.hasError())
+    {
+        return CatalogDevelopRecipeSaveResult::failure(current.error());
+    }
+    auto recipe = current.value().has_value() ? current.value()->recipe : types::DevelopRecipe{};
+    recipe.params = params;
+    return saveRecipeState(photoId, recipe, expectedRevision);
+}
+
 // 목적: 안정적 photo identity의 저장된 현재 develop parameter를 조회
 // 입력: photoId: 조회할 catalog-local PhotoId
 // 출력: 저장값 또는 아직 저장되지 않았으면 빈 값
 CatalogDevelopParamsResult CatalogDevelopRepository::loadParams(types::PhotoId photoId) const
 {
-    const types::Result<std::monostate, types::CoreError> photo = requirePhoto(m_database.m_database, photoId);
-
-    if (photo.hasError())
+    const auto state = loadState(photoId);
+    if (state.hasError())
     {
-        return CatalogDevelopParamsResult::failure(photo.error());
+        return CatalogDevelopParamsResult::failure(state.error());
     }
-
-    QSqlQuery query(m_database.m_database);
-    query.prepare(QStringLiteral("SELECT params_json FROM develop_params WHERE photo_id = :photoId"));
-    query.bindValue(QStringLiteral(":photoId"), photoId.value);
-
-    if (!query.exec())
-    {
-        return CatalogDevelopParamsResult::failure(makeDatabaseError(
-            QStringLiteral("Unable to load catalog develop parameters: %1").arg(query.lastError().text())));
-    }
-
-    if (!query.next())
-    {
-        return CatalogDevelopParamsResult::success(std::nullopt);
-    }
-
-    const types::Result<types::DevelopParams, types::CoreError> params =
-        deserializeDevelopParams(query.value(0).toString());
-
-    if (params.hasError())
-    {
-        return CatalogDevelopParamsResult::failure(params.error());
-    }
-
-    return CatalogDevelopParamsResult::success(params.value());
+    return CatalogDevelopParamsResult::success(state.value().has_value() ? std::optional{state.value()->params}
+                                                                         : std::nullopt);
 }
 
 // 목적: 안정적 photo identity의 저장된 develop parameter와 persisted revision 조회
@@ -513,40 +727,22 @@ CatalogDevelopParamsResult CatalogDevelopRepository::loadParams(types::PhotoId p
 // 출력: 저장된 state 또는 아직 저장되지 않았으면 빈 값
 CatalogDevelopStateResult CatalogDevelopRepository::loadState(types::PhotoId photoId) const
 {
-    const types::Result<std::monostate, types::CoreError> photo = requirePhoto(m_database.m_database, photoId);
-    if (photo.hasError())
+    const auto state = loadRecipeState(photoId);
+    if (state.hasError())
     {
-        return CatalogDevelopStateResult::failure(photo.error());
+        return CatalogDevelopStateResult::failure(state.error());
     }
-
-    QSqlQuery query(m_database.m_database);
-    query.prepare(QStringLiteral("SELECT params_json, revision FROM develop_params WHERE photo_id = :photoId"));
-    query.bindValue(QStringLiteral(":photoId"), photoId.value);
-    if (!query.exec())
-    {
-        return CatalogDevelopStateResult::failure(makeDatabaseError(
-            QStringLiteral("Unable to load catalog develop state: %1").arg(query.lastError().text())));
-    }
-    if (!query.next())
+    if (!state.value().has_value())
     {
         return CatalogDevelopStateResult::success(std::nullopt);
     }
-
-    const types::Result<types::DevelopParams, types::CoreError> params =
-        deserializeDevelopParams(query.value(0).toString());
-    const qint64 revision = query.value(1).toLongLong();
-    if (params.hasError())
-    {
-        return CatalogDevelopStateResult::failure(params.error());
-    }
-    if (revision <= 0)
+    if (!state.value()->recipe.localMasks.masks.empty())
     {
         return CatalogDevelopStateResult::failure(
-            makeDatabaseError(QStringLiteral("Catalog develop revision is invalid.")));
+            {types::ErrorCode::UnsupportedFormat, QStringLiteral("A global-only reader cannot consume local masks.")});
     }
-
     return CatalogDevelopStateResult::success(
-        CatalogDevelopState{params.value(), static_cast<types::DevelopRevision>(revision)});
+        CatalogDevelopState{state.value()->recipe.params, state.value()->revision});
 }
 
 // 목적: caller가 읽은 revision과 일치할 때만 develop state를 원자적으로 저장
@@ -556,50 +752,25 @@ CatalogDevelopSaveResult CatalogDevelopRepository::saveState(types::PhotoId phot
                                                              const types::DevelopParams& params,
                                                              types::DevelopRevision expectedRevision)
 {
-    constexpr auto MaximumPersistedRevision = static_cast<types::DevelopRevision>(std::numeric_limits<qint64>::max());
-    if (!isValidDevelopParams(params) || expectedRevision >= MaximumPersistedRevision)
+    if (!isValidDevelopParams(params) ||
+        expectedRevision >= static_cast<types::DevelopRevision>(std::numeric_limits<qint64>::max()))
     {
         return CatalogDevelopSaveResult::failure(
             {types::ErrorCode::InvalidArgument, QStringLiteral("Develop state or expected revision is invalid.")});
     }
-
-    const types::Result<std::monostate, types::CoreError> photo = requirePhoto(m_database.m_database, photoId);
-    if (photo.hasError())
+    const auto current = loadRecipeState(photoId);
+    if (current.hasError())
     {
-        return CatalogDevelopSaveResult::failure(photo.error());
+        return CatalogDevelopSaveResult::failure(current.error());
     }
-
-    QSqlQuery query(m_database.m_database);
-    if (expectedRevision == 0)
-    {
-        query.prepare(QStringLiteral("INSERT INTO develop_params "
-                                     "(photo_id, params_json, updated_at_ms, revision) "
-                                     "VALUES (:photoId, :params, :updatedAtMs, 1) "
-                                     "ON CONFLICT(photo_id) DO NOTHING"));
-    }
-    else
-    {
-        query.prepare(QStringLiteral("UPDATE develop_params SET params_json = :params, "
-                                     "updated_at_ms = :updatedAtMs, revision = revision + 1 "
-                                     "WHERE photo_id = :photoId AND revision = :expectedRevision"));
-        query.bindValue(QStringLiteral(":expectedRevision"), static_cast<qint64>(expectedRevision));
-    }
-    query.bindValue(QStringLiteral(":photoId"), photoId.value);
-    query.bindValue(QStringLiteral(":params"), serializeDevelopParams(params));
-    query.bindValue(QStringLiteral(":updatedAtMs"), QDateTime::currentMSecsSinceEpoch());
-
-    if (!query.exec())
-    {
-        return CatalogDevelopSaveResult::failure(makeDatabaseError(
-            QStringLiteral("Unable to save catalog develop state: %1").arg(query.lastError().text())));
-    }
-    if (query.numRowsAffected() != 1)
+    if (current.value().has_value() && !current.value()->recipe.localMasks.masks.empty())
     {
         return CatalogDevelopSaveResult::failure(
-            makeConflictError(QStringLiteral("Catalog develop state changed after the caller loaded it.")));
+            {types::ErrorCode::UnsupportedFormat, QStringLiteral("A global-only writer cannot replace local masks.")});
     }
-
-    return CatalogDevelopSaveResult::success({params, expectedRevision + 1});
+    const auto saved = saveRecipeState(photoId, {params, {}}, expectedRevision);
+    return saved.hasError() ? CatalogDevelopSaveResult::failure(saved.error())
+                            : CatalogDevelopSaveResult::success({saved.value().recipe.params, saved.value().revision});
 }
 
 // 목적: 안정적 photo identity의 현재 develop parameter를 추가 또는 갱신
@@ -613,30 +784,37 @@ CatalogDevelopStoreResult CatalogDevelopRepository::saveParams(types::PhotoId ph
         return CatalogDevelopStoreResult::failure(
             {types::ErrorCode::InvalidArgument, QStringLiteral("Develop parameters are invalid.")});
     }
-
-    const types::Result<std::monostate, types::CoreError> photo = requirePhoto(m_database.m_database, photoId);
-
-    if (photo.hasError())
-    {
-        return CatalogDevelopStoreResult::failure(photo.error());
-    }
-
-    QSqlQuery query(m_database.m_database);
-    query.prepare(QStringLiteral("INSERT INTO develop_params (photo_id, params_json, updated_at_ms, revision) "
-                                 "VALUES (:photoId, :params, :updatedAtMs, 1) "
-                                 "ON CONFLICT(photo_id) DO UPDATE SET "
-                                 "params_json = excluded.params_json, updated_at_ms = excluded.updated_at_ms, "
-                                 "revision = develop_params.revision + 1"));
-    query.bindValue(QStringLiteral(":photoId"), photoId.value);
-    query.bindValue(QStringLiteral(":params"), serializeDevelopParams(params));
-    query.bindValue(QStringLiteral(":updatedAtMs"), QDateTime::currentMSecsSinceEpoch());
-
-    if (!query.exec())
+    QSqlQuery begin(m_database.m_database);
+    if (!begin.exec(QStringLiteral("BEGIN IMMEDIATE")))
     {
         return CatalogDevelopStoreResult::failure(makeDatabaseError(
-            QStringLiteral("Unable to save catalog develop parameters: %1").arg(query.lastError().text())));
+            QStringLiteral("Unable to begin guarded Develop write: %1").arg(begin.lastError().text())));
     }
-
+    const auto fail = [&](const types::CoreError& error) {
+        (void)m_database.m_database.rollback();
+        return CatalogDevelopStoreResult::failure(error);
+    };
+    const auto current = loadRecipeState(photoId);
+    if (current.hasError())
+    {
+        return fail(current.error());
+    }
+    if (current.value().has_value() && !current.value()->recipe.localMasks.masks.empty())
+    {
+        return fail(
+            {types::ErrorCode::UnsupportedFormat, QStringLiteral("A global-only writer cannot replace local masks.")});
+    }
+    const auto revision = current.value().has_value() ? current.value()->revision : 0;
+    const auto saved = saveRecipeState(photoId, {params, {}}, revision);
+    if (saved.hasError())
+    {
+        return fail(saved.error());
+    }
+    if (!m_database.m_database.commit())
+    {
+        return fail(makeDatabaseError(QStringLiteral("Unable to commit guarded Develop write: %1")
+                                          .arg(m_database.m_database.lastError().text())));
+    }
     return CatalogDevelopStoreResult::success({});
 }
 

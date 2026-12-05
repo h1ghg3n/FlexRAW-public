@@ -86,6 +86,50 @@ TEST(RawProcessingPortable, MapsSourceFlipWithoutQt)
     EXPECT_EQ(RawOrientation::Rotate90Clockwise, rawOrientationFromSourceFlip(6));
 }
 
+TEST(RawProcessingPortable, SourceGeometryDistinguishesPendingTransformFromAppliedOrientation)
+{
+    for (const auto flip : {0, 3, 5, 6, 90, 180, 270})
+    {
+        const auto pending = rawOrientationFromSourceFlip(flip);
+        auto raster = RawDecodedRaster8::create(
+            std::vector<std::uint8_t>(18), 3, 2, 9, RawRasterLayout::Rgb8, pending, {3, 2, 3, 2, flip});
+        ASSERT_TRUE(raster);
+        const auto proof = resolveRawSourceGeometry(*raster);
+        ASSERT_TRUE(proof);
+        const bool quarter =
+            pending == RawOrientation::Rotate90Clockwise || pending == RawOrientation::Rotate90CounterClockwise;
+        EXPECT_EQ(proof->width, quarter ? 2U : 3U);
+        EXPECT_EQ(proof->height, quarter ? 3U : 2U);
+        const auto expected = flip == 0 ? 1 : (flip == 3 || flip == 180 ? 3 : (flip == 5 || flip == 270 ? 8 : 6));
+        EXPECT_EQ(proof->sourceOrientation, expected);
+        auto alreadyOriented = RawDecodedRaster8::create(std::vector<std::uint8_t>(18),
+                                                         3,
+                                                         2,
+                                                         9,
+                                                         RawRasterLayout::Rgb8,
+                                                         RawOrientation::AsDecoded,
+                                                         {3, 2, 3, 2, flip});
+        ASSERT_TRUE(alreadyOriented);
+        const auto applied = resolveRawSourceGeometry(*alreadyOriented);
+        ASSERT_TRUE(applied);
+        EXPECT_EQ(applied->width, 3U);
+        EXPECT_EQ(applied->height, 2U);
+        EXPECT_EQ(applied->sourceOrientation, expected);
+    }
+    for (const auto flip : {7, -1, 0})
+    {
+        auto raster = RawDecodedRaster8::create(std::vector<std::uint8_t>(18),
+                                                3,
+                                                2,
+                                                9,
+                                                RawRasterLayout::Rgb8,
+                                                RawOrientation::Rotate90Clockwise,
+                                                {3, 2, 3, 2, flip});
+        ASSERT_TRUE(raster);
+        EXPECT_FALSE(resolveRawSourceGeometry(*raster));
+    }
+}
+
 TEST(RawProcessingPortable, RejectsEmptyDecodePath)
 {
     const RawDecodeResult result = decodeRawRaster8({});

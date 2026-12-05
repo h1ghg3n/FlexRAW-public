@@ -5,6 +5,111 @@
 namespace flexraw::core::history
 {
 
+types::DevelopRecipe DevelopHistory::selectRecipe(const QString& photoKey, const types::DevelopRecipe& initialRecipe)
+{
+    auto state = m_photoHistories.find(photoKey);
+    if (state == m_photoHistories.end())
+    {
+        PhotoHistory initial;
+        initial.recipe = initialRecipe;
+        state = m_photoHistories.insert(photoKey, std::move(initial));
+    }
+    return state->recipe;
+}
+
+types::DevelopRecipe DevelopHistory::currentRecipe(const QString& photoKey) const
+{
+    const auto state = m_photoHistories.constFind(photoKey);
+    return state == m_photoHistories.cend() ? types::DevelopRecipe{} : state->recipe;
+}
+
+bool DevelopHistory::updateRecipe(const QString& photoKey, const types::DevelopRecipe& recipe)
+{
+    PhotoHistory& state = stateFor(photoKey);
+    if (state.recipe == recipe)
+    {
+        return false;
+    }
+    if (!state.editInProgress || !state.editRecorded)
+    {
+        state.undoStack.push_back(state.recipe);
+        state.redoStack.clear();
+        state.editRecorded = state.editInProgress;
+    }
+    if (state.recipe.params != recipe.params)
+    {
+        ++state.revision;
+    }
+    if (state.recipe.localMasks != recipe.localMasks)
+    {
+        ++state.localRevision;
+    }
+    state.recipe = recipe;
+    return true;
+}
+
+void DevelopHistory::restoreRecipe(PhotoHistory& state,
+                                   QVector<types::DevelopRecipe>& from,
+                                   QVector<types::DevelopRecipe>& to)
+{
+    const auto previous = state.recipe;
+    to.push_back(previous);
+    state.recipe = from.takeLast();
+    const bool localChanged = previous.localMasks != state.recipe.localMasks;
+    if (previous.params != state.recipe.params || !localChanged)
+    {
+        ++state.revision;
+    }
+    if (localChanged)
+    {
+        ++state.localRevision;
+    }
+}
+
+std::optional<types::DevelopRecipe> DevelopHistory::undoRecipe(const QString& photoKey)
+{
+    auto& state = stateFor(photoKey);
+    endEdit(photoKey);
+    if (state.undoStack.isEmpty())
+    {
+        return std::nullopt;
+    }
+    restoreRecipe(state, state.undoStack, state.redoStack);
+    return state.recipe;
+}
+
+std::optional<types::DevelopRecipe> DevelopHistory::redoRecipe(const QString& photoKey)
+{
+    auto& state = stateFor(photoKey);
+    endEdit(photoKey);
+    if (state.redoStack.isEmpty())
+    {
+        return std::nullopt;
+    }
+    restoreRecipe(state, state.redoStack, state.undoStack);
+    return state.recipe;
+}
+
+bool DevelopHistory::canUndoGlobal(const QString& photoKey) const
+{
+    const auto state = m_photoHistories.constFind(photoKey);
+    return state != m_photoHistories.cend() && !state->undoStack.isEmpty() &&
+           state->undoStack.constLast().localMasks == state->recipe.localMasks;
+}
+
+bool DevelopHistory::canRedoGlobal(const QString& photoKey) const
+{
+    const auto state = m_photoHistories.constFind(photoKey);
+    return state != m_photoHistories.cend() && !state->redoStack.isEmpty() &&
+           state->redoStack.constLast().localMasks == state->recipe.localMasks;
+}
+
+types::DevelopRevision DevelopHistory::localRevision(const QString& photoKey) const
+{
+    const auto state = m_photoHistories.constFind(photoKey);
+    return state == m_photoHistories.cend() ? 0 : state->localRevision;
+}
+
 // 목적: 지정 사진의 현재 develop 상태를 반환하고 없으면 기본값으로 초기화
 // 입력: photoPath: 사진별 history를 구분할 정규화된 파일 경로
 // 출력: 현재 DevelopParams 값
@@ -23,11 +128,11 @@ types::DevelopParams DevelopHistory::selectPhoto(const QString& photoKey, const 
     if (state == m_photoHistories.end())
     {
         PhotoHistory initialState;
-        initialState.currentParams = initialParams;
+        initialState.recipe.params = initialParams;
         state = m_photoHistories.insert(photoKey, std::move(initialState));
     }
 
-    return state->currentParams;
+    return state->recipe.params;
 }
 
 // 목적: 연속된 UI 조작을 하나의 undo 단계로 시작
@@ -45,23 +150,9 @@ void DevelopHistory::beginEdit(const QString& photoPath)
 // 출력: 변경이 적용되면 true
 bool DevelopHistory::update(const QString& photoPath, const types::DevelopParams& params)
 {
-    PhotoHistory& state = stateFor(photoPath);
-
-    if (state.currentParams == params)
-    {
-        return false;
-    }
-
-    if (!state.editInProgress || !state.editRecorded)
-    {
-        state.undoStack.push_back(state.currentParams);
-        state.redoStack.clear();
-        state.editRecorded = state.editInProgress;
-    }
-
-    state.currentParams = params;
-    ++state.revision;
-    return true;
+    auto recipe = stateFor(photoPath).recipe;
+    recipe.params = params;
+    return updateRecipe(photoPath, recipe);
 }
 
 // 목적: 현재 연속 UI 조작을 마쳐 다음 조작을 별도 undo 단계로 분리
@@ -82,15 +173,13 @@ std::optional<types::DevelopParams> DevelopHistory::undo(const QString& photoPat
     PhotoHistory& state = stateFor(photoPath);
     endEdit(photoPath);
 
-    if (state.undoStack.isEmpty())
+    if (!canUndoGlobal(photoPath))
     {
         return std::nullopt;
     }
 
-    state.redoStack.push_back(state.currentParams);
-    state.currentParams = state.undoStack.takeLast();
-    ++state.revision;
-    return state.currentParams;
+    restoreRecipe(state, state.undoStack, state.redoStack);
+    return state.recipe.params;
 }
 
 // 목적: 사진의 마지막으로 되돌린 develop 변경을 다시 적용한 상태 반환
@@ -101,15 +190,13 @@ std::optional<types::DevelopParams> DevelopHistory::redo(const QString& photoPat
     PhotoHistory& state = stateFor(photoPath);
     endEdit(photoPath);
 
-    if (state.redoStack.isEmpty())
+    if (!canRedoGlobal(photoPath))
     {
         return std::nullopt;
     }
 
-    state.undoStack.push_back(state.currentParams);
-    state.currentParams = state.redoStack.takeLast();
-    ++state.revision;
-    return state.currentParams;
+    restoreRecipe(state, state.redoStack, state.undoStack);
+    return state.recipe.params;
 }
 
 // 목적: 사진에 적용 가능한 undo 단계 존재 여부 확인

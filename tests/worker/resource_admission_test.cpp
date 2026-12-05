@@ -39,6 +39,14 @@ namespace
 
 constexpr std::uint64_t MiB = MebibyteBytes;
 
+// 목적: loopback fake가 받은 HTTP request-line의 구분 공백 차이를 제거해 operation token 검증
+// 입력: request: header와 body가 포함된 raw HTTP request
+// 출력: 첫 CRLF 앞의 method, request-target, version을 단일 공백으로 구분한 문자열
+[[nodiscard]] QByteArray normalizedRequestLine(const QByteArray& request)
+{
+    return request.left(request.indexOf("\r\n")).simplified();
+}
+
 // 목적: Qt event를 처리하며 HTTP fake server condition이 만족될 때까지 bounded wait
 // 입력: predicate: 완료 판정, timeoutMilliseconds: 최대 대기 시간
 // 출력: timeout 전에 predicate가 true가 되면 true
@@ -546,11 +554,11 @@ TEST(ResourceRouterAdmissionTest, EncodesAcquireAndMapsGrantedLease)
     const ResourceAdmissionDecision decision =
         admission.acquire(makeLeaseRequest("018f5c30-0000-0000-0000-000000000001", 768));
 
-    ASSERT_TRUE(decision.granted());
+    ASSERT_TRUE(decision.granted()) << decision.diagnostic;
     EXPECT_EQ("lease-1", decision.lease->id);
     ASSERT_TRUE(waitForCondition([&]() { return router.requestCount() == 1; }));
     const QByteArray request = router.requestAt(0);
-    EXPECT_TRUE(request.startsWith("POST /v1/leases HTTP/1.1"));
+    EXPECT_EQ(QByteArray("POST /v1/leases HTTP/1.1"), normalizedRequestLine(request));
     EXPECT_TRUE(request.contains("\"request_id\":\"018f5c30-0000-0000-0000-000000000001\""));
     EXPECT_TRUE(request.contains("\"memory_mb\":768"));
     EXPECT_TRUE(request.contains("\"gpu\":false"));
@@ -618,14 +626,14 @@ TEST(ResourceRouterAdmissionTest, RenewsThenReleasesUsingV1LeasePaths)
     const RenderResourceLease lease{"lease-2", std::chrono::system_clock::now()};
 
     const ResourceAdmissionDecision renewed = admission.renew(lease, std::chrono::seconds(60));
-    ASSERT_TRUE(renewed.granted());
+    ASSERT_TRUE(renewed.granted()) << renewed.diagnostic;
     EXPECT_EQ("lease-2", renewed.lease->id);
     EXPECT_TRUE(admission.release(*renewed.lease).released);
 
     ASSERT_TRUE(waitForCondition([&]() { return router.requestCount() == 2; }));
-    EXPECT_TRUE(router.requestAt(0).startsWith("POST /v1/leases/lease-2/renew HTTP/1.1"));
+    EXPECT_EQ(QByteArray("POST /v1/leases/lease-2/renew HTTP/1.1"), normalizedRequestLine(router.requestAt(0)));
     EXPECT_TRUE(router.requestAt(0).contains("\"ttl_seconds\":60"));
-    EXPECT_TRUE(router.requestAt(1).startsWith("DELETE /v1/leases/lease-2 HTTP/1.1"));
+    EXPECT_EQ(QByteArray("DELETE /v1/leases/lease-2 HTTP/1.1"), normalizedRequestLine(router.requestAt(1)));
 }
 
 TEST(AdmissionRenderJobRunnerTest, PreservesBusyAndRetryAdviceBeforeDelegateExecution)
@@ -763,8 +771,8 @@ TEST(ResourceAdmissionIntegrationTest, UsesRealRouterAdapterFromSchedulerWorkerT
     ASSERT_TRUE(outcome->result.hasValue());
     ASSERT_TRUE(outcome->result.value().hasValue());
     EXPECT_EQ(1, delegate.executeCount());
-    EXPECT_TRUE(router.requestAt(0).startsWith("POST /v1/leases HTTP/1.1"));
-    EXPECT_TRUE(router.requestAt(1).startsWith("DELETE /v1/leases/thread-lease HTTP/1.1"));
+    EXPECT_EQ(QByteArray("POST /v1/leases HTTP/1.1"), normalizedRequestLine(router.requestAt(0)));
+    EXPECT_EQ(QByteArray("DELETE /v1/leases/thread-lease HTTP/1.1"), normalizedRequestLine(router.requestAt(1)));
 }
 
 TEST(PlatformMemoryProbeTest, CurrentPlatformAdapterReportsPlausiblePhysicalMemorySnapshot)

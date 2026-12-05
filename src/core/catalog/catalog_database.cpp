@@ -47,7 +47,7 @@ struct CatalogMigration
     const char* resourcePath;
 };
 
-constexpr std::array<CatalogMigration, 11> CatalogMigrations{
+constexpr std::array<CatalogMigration, 12> CatalogMigrations{
     CatalogMigration{1, ":/sql/migrations/v1__init.sql"},
     CatalogMigration{2, ":/sql/migrations/v2__create_photos.sql"},
     CatalogMigration{3, ":/sql/migrations/v3__create_develop_state.sql"},
@@ -59,6 +59,7 @@ constexpr std::array<CatalogMigration, 11> CatalogMigrations{
     CatalogMigration{9, ":/sql/migrations/v9__add_photo_culling.sql"},
     CatalogMigration{10, ":/sql/migrations/v10__add_photo_inclusion.sql"},
     CatalogMigration{11, ":/sql/migrations/v11__add_catalog_identity.sql"},
+    CatalogMigration{12, ":/sql/migrations/v12__add_local_masks.sql"},
 };
 
 constexpr int CurrentSchemaVersion = CatalogMigrations.back().version;
@@ -75,7 +76,7 @@ struct CatalogColumnRequirement
 };
 
 constexpr CatalogColumnRequirement RequiredCatalogColumns[]{
-    {1, 11, "schema_version", "version"},
+    {1, 12, "schema_version", "version"},
     {2, 4, "photos", "id"},
     {2, 4, "photos", "path"},
     {2, 4, "photos", "extension"},
@@ -84,42 +85,43 @@ constexpr CatalogColumnRequirement RequiredCatalogColumns[]{
     {2, 4, "photos", "scan_status"},
     {2, 4, "photos", "file_mtime_ms"},
     {2, 4, "photos", "imported_at_ms"},
-    {5, 11, "photos", "id"},
-    {5, 11, "photos", "source_path"},
-    {5, 11, "photos", "last_known_path"},
-    {5, 11, "photos", "extension"},
-    {5, 11, "photos", "display_name"},
-    {5, 11, "photos", "kind"},
-    {5, 11, "photos", "scan_status"},
-    {5, 11, "photos", "source_size_bytes"},
-    {5, 11, "photos", "source_mtime_ms"},
-    {5, 11, "photos", "source_sha256"},
-    {5, 11, "photos", "source_binding_state"},
-    {5, 11, "photos", "imported_at_ms"},
-    {7, 11, "photos", "source_parent_path"},
-    {9, 11, "photos", "culling_state"},
-    {10, 11, "photos", "inclusion_state"},
-    {3, 11, "develop_params", "photo_id"},
-    {3, 11, "develop_params", "params_json"},
-    {3, 11, "develop_params", "updated_at_ms"},
-    {6, 11, "develop_params", "revision"},
-    {3, 11, "develop_history", "id"},
-    {3, 11, "develop_history", "photo_id"},
-    {3, 11, "develop_history", "step_id"},
-    {3, 11, "develop_history", "params_json"},
-    {3, 11, "develop_history", "created_at_ms"},
-    {4, 11, "presets", "id"},
-    {4, 11, "presets", "name"},
-    {4, 11, "presets", "category"},
-    {4, 11, "presets", "params_json"},
-    {4, 11, "presets", "created_at_ms"},
-    {4, 11, "presets", "updated_at_ms"},
-    {8, 11, "projects", "id"},
-    {8, 11, "projects", "name"},
-    {8, 11, "project_photos", "project_id"},
-    {8, 11, "project_photos", "photo_id"},
-    {11, 11, "flexraw_catalog_metadata", "id"},
-    {11, 11, "flexraw_catalog_metadata", "catalog_uuid"},
+    {5, 12, "photos", "id"},
+    {5, 12, "photos", "source_path"},
+    {5, 12, "photos", "last_known_path"},
+    {5, 12, "photos", "extension"},
+    {5, 12, "photos", "display_name"},
+    {5, 12, "photos", "kind"},
+    {5, 12, "photos", "scan_status"},
+    {5, 12, "photos", "source_size_bytes"},
+    {5, 12, "photos", "source_mtime_ms"},
+    {5, 12, "photos", "source_sha256"},
+    {5, 12, "photos", "source_binding_state"},
+    {5, 12, "photos", "imported_at_ms"},
+    {7, 12, "photos", "source_parent_path"},
+    {9, 12, "photos", "culling_state"},
+    {10, 12, "photos", "inclusion_state"},
+    {3, 12, "develop_params", "photo_id"},
+    {3, 12, "develop_params", "params_json"},
+    {3, 12, "develop_params", "updated_at_ms"},
+    {6, 12, "develop_params", "revision"},
+    {12, 12, "develop_params", "local_masks_json"},
+    {3, 12, "develop_history", "id"},
+    {3, 12, "develop_history", "photo_id"},
+    {3, 12, "develop_history", "step_id"},
+    {3, 12, "develop_history", "params_json"},
+    {3, 12, "develop_history", "created_at_ms"},
+    {4, 12, "presets", "id"},
+    {4, 12, "presets", "name"},
+    {4, 12, "presets", "category"},
+    {4, 12, "presets", "params_json"},
+    {4, 12, "presets", "created_at_ms"},
+    {4, 12, "presets", "updated_at_ms"},
+    {8, 12, "projects", "id"},
+    {8, 12, "projects", "name"},
+    {8, 12, "project_photos", "project_id"},
+    {8, 12, "project_photos", "photo_id"},
+    {11, 12, "flexraw_catalog_metadata", "id"},
+    {11, 12, "flexraw_catalog_metadata", "catalog_uuid"},
 };
 
 struct CatalogKeyRequirement
@@ -131,21 +133,21 @@ struct CatalogKeyRequirement
 };
 
 constexpr CatalogKeyRequirement RequiredCatalogPrimaryKeys[]{
-    {2, 11, "photos", "id"},
-    {3, 11, "develop_params", "photo_id"},
-    {3, 11, "develop_history", "id"},
-    {4, 11, "presets", "id"},
-    {8, 11, "projects", "id"},
-    {8, 11, "project_photos", "project_id,photo_id"},
-    {11, 11, "flexraw_catalog_metadata", "id"},
+    {2, 12, "photos", "id"},
+    {3, 12, "develop_params", "photo_id"},
+    {3, 12, "develop_history", "id"},
+    {4, 12, "presets", "id"},
+    {8, 12, "projects", "id"},
+    {8, 12, "project_photos", "project_id,photo_id"},
+    {11, 12, "flexraw_catalog_metadata", "id"},
 };
 
 constexpr CatalogKeyRequirement RequiredCatalogUniqueKeys[]{
     {2, 4, "photos", "path"},
-    {5, 11, "photos", "source_path"},
-    {3, 11, "develop_history", "photo_id,step_id"},
-    {4, 11, "presets", "category,name"},
-    {11, 11, "flexraw_catalog_metadata", "catalog_uuid"},
+    {5, 12, "photos", "source_path"},
+    {3, 12, "develop_history", "photo_id,step_id"},
+    {4, 12, "presets", "category,name"},
+    {11, 12, "flexraw_catalog_metadata", "catalog_uuid"},
 };
 
 struct CatalogForeignKeyRequirement
@@ -157,10 +159,10 @@ struct CatalogForeignKeyRequirement
 };
 
 constexpr CatalogForeignKeyRequirement RequiredCatalogForeignKeys[]{
-    {3, 11, "develop_params", "photo_id>photos.id|NO ACTION|CASCADE"},
-    {3, 11, "develop_history", "photo_id>photos.id|NO ACTION|CASCADE"},
-    {8, 11, "project_photos", "project_id>projects.id|NO ACTION|CASCADE"},
-    {8, 11, "project_photos", "photo_id>photos.id|NO ACTION|CASCADE"},
+    {3, 12, "develop_params", "photo_id>photos.id|NO ACTION|CASCADE"},
+    {3, 12, "develop_history", "photo_id>photos.id|NO ACTION|CASCADE"},
+    {8, 12, "project_photos", "project_id>projects.id|NO ACTION|CASCADE"},
+    {8, 12, "project_photos", "photo_id>photos.id|NO ACTION|CASCADE"},
 };
 
 struct SourceParentBackfillRecord

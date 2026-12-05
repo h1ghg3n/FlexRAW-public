@@ -32,6 +32,7 @@ if(FLEXRAW_BUILD_DESKTOP OR FLEXRAW_BUILD_WORKER OR FLEXRAW_BUILD_MCP)
     # Worker/Desktop과 현재 bundled Orchestration을 사용하는 MCP가 공유하는 resolved render dependency
     add_subdirectory(raw)
     add_subdirectory(develop)
+    add_subdirectory(geometry)
     add_subdirectory(color)
     add_subdirectory(export)
     add_subdirectory(render)
@@ -58,6 +59,8 @@ if(FLEXRAW_BUILD_DESKTOP OR FLEXRAW_BUILD_WORKER OR FLEXRAW_BUILD_MCP)
             flexraw_core_catalog
             flexraw_core_raw
             flexraw_core_develop
+            flexraw_core_geometry_processing
+            flexraw_core_geometry_qt_adapter
             flexraw_core_color
             flexraw_core_preview
             flexraw_core_export
@@ -71,6 +74,7 @@ elseif(FLEXRAW_BUILD_CLI OR (FLEXRAW_BUILD_TESTS AND FLEXRAW_BUILD_PORTABLE_TEST
     # Portable lane과 Terminal CLI는 Qt package 없이 neutral processing target을 실제 build한다.
     add_subdirectory(raw)
     add_subdirectory(develop)
+    add_subdirectory(geometry)
     add_subdirectory(color)
     add_subdirectory(export)
     add_subdirectory(render)

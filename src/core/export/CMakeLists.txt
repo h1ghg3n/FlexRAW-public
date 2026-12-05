@@ -8,20 +8,20 @@ set_target_properties(flexraw_core_export_processing PROPERTIES
 )
 
 target_sources(flexraw_core_export_processing PRIVATE
-    export_options.h
-    export_processing.cpp
-    export_processing.h
+    processing/export_options.h
+    processing/export_processing.cpp
+    processing/export_processing.h
 )
 
 target_include_directories(flexraw_core_export_processing PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/processing
 )
 
 if(MSVC)
     target_compile_options(flexraw_core_export_processing PRIVATE /utf-8)
 endif()
 
-if(FLEXRAW_BUILD_CLI OR (FLEXRAW_BUILD_TESTS AND FLEXRAW_BUILD_PORTABLE_TESTS))
+if(FLEXRAW_ENGINE_STANDALONE OR FLEXRAW_BUILD_CLI OR (FLEXRAW_BUILD_TESTS AND FLEXRAW_BUILD_PORTABLE_TESTS))
 
 add_library(flexraw_core_export_png STATIC)
 
@@ -31,12 +31,12 @@ set_target_properties(flexraw_core_export_png PROPERTIES
 )
 
 target_sources(flexraw_core_export_png PRIVATE
-    png_encoder.cpp
-    png_encoder.h
+    png/png_encoder.cpp
+    png/png_encoder.h
 )
 
 target_include_directories(flexraw_core_export_png PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/png
 )
 
 target_link_libraries(flexraw_core_export_png
@@ -47,6 +47,14 @@ target_link_libraries(flexraw_core_export_png
         PNG::PNG
 )
 
+if(MSVC)
+    target_compile_options(flexraw_core_export_png PRIVATE /utf-8)
+endif()
+
+endif()
+
+if(FLEXRAW_BUILD_CLI OR (FLEXRAW_BUILD_TESTS AND FLEXRAW_BUILD_PORTABLE_TESTS))
+
 add_library(flexraw_core_export_file STATIC)
 
 set_target_properties(flexraw_core_export_file PROPERTIES
@@ -55,12 +63,12 @@ set_target_properties(flexraw_core_export_file PROPERTIES
 )
 
 target_sources(flexraw_core_export_file PRIVATE
-    png_artifact_publisher.cpp
-    png_artifact_publisher.h
+    file/png_artifact_publisher.cpp
+    file/png_artifact_publisher.h
 )
 
 target_include_directories(flexraw_core_export_file PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/file
 )
 
 target_link_libraries(flexraw_core_export_file PUBLIC
@@ -69,7 +77,6 @@ target_link_libraries(flexraw_core_export_file PUBLIC
 )
 
 if(MSVC)
-    target_compile_options(flexraw_core_export_png PRIVATE /utf-8)
     target_compile_options(flexraw_core_export_file PRIVATE /utf-8)
 endif()
 
@@ -80,12 +87,12 @@ if(FLEXRAW_BUILD_DESKTOP OR FLEXRAW_BUILD_WORKER OR FLEXRAW_BUILD_MCP)
 add_library(flexraw_core_export_qt_adapter STATIC)
 
 target_sources(flexraw_core_export_qt_adapter PRIVATE
-    export_qt_adapter.cpp
-    export_qt_adapter.h
+    qt/export_qt_adapter.cpp
+    qt/export_qt_adapter.h
 )
 
 target_include_directories(flexraw_core_export_qt_adapter PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/qt
 )
 
 target_link_libraries(flexraw_core_export_qt_adapter
@@ -102,12 +109,15 @@ target_link_libraries(flexraw_core_export_qt_adapter
 add_library(flexraw_core_export STATIC)
 
 target_sources(flexraw_core_export PRIVATE
-    export.cpp
-    export.h
+    file/export.cpp
+    file/export.h
+    file/export_compute_qt_adapter.h
+    file/local_mask_export.cpp
+    file/local_mask_export.h
 )
 
 target_include_directories(flexraw_core_export PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/file
 )
 
 target_link_libraries(flexraw_core_export
@@ -118,7 +128,9 @@ target_link_libraries(flexraw_core_export
         Qt6::Gui
     PRIVATE
         flexraw_core_develop
+        flexraw_core_image_qt_adapter
         flexraw_core_export_qt_adapter
+        flexraw_core_geometry_qt_adapter
         flexraw_core_raw
         flexraw_core_util
         Exiv2::exiv2lib

@@ -24,7 +24,7 @@ TEST(DevelopParamsValidationTest, AcceptsDefaultParameters)
 
 TEST(DevelopParamsValidationTest, IdentifiesEveryValidationCategory)
 {
-    const std::array<ValidationCase, 20> cases{{
+    const std::array<ValidationCase, 22> cases{{
         {DevelopParamsValidationIssue::ExposureNotFinite,
          [](types::DevelopParams& params) { params.exposureEv = std::numeric_limits<float>::infinity(); }},
         {DevelopParamsValidationIssue::ContrastOutOfRange,
@@ -61,6 +61,10 @@ TEST(DevelopParamsValidationTest, IdentifiesEveryValidationCategory)
          [](types::DevelopParams& params) { params.toneCurveHighlights = 1.1F; }},
         {DevelopParamsValidationIssue::PointCurveOutOfRange,
          [](types::DevelopParams& params) { params.pointCurveMidtones = std::numeric_limits<float>::infinity(); }},
+        {DevelopParamsValidationIssue::RightAngleRotationInvalid,
+         [](types::DevelopParams& params) { params.rightAngleRotation = static_cast<types::RightAngleRotation>(99); }},
+        {DevelopParamsValidationIssue::CropOutOfRange,
+         [](types::DevelopParams& params) { params.crop.right = params.crop.left; }},
     }};
 
     for (std::size_t index = 0; index < cases.size(); ++index)

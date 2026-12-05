@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include <QCoreApplication>
@@ -34,6 +35,7 @@
 #include "qt_source_resolution_event_source.h"
 #include "qt_worker_profile_settings_adapter.h"
 #include "test_path_identity_service.h"
+#include "test_preset_client.h"
 
 namespace flexraw::ui::mainwindow
 {
@@ -44,12 +46,17 @@ class DormantActivityPreviewPipeline final : public core::orchestration::IPrevie
 {
 public:
     // 목적: Activity adapter test에서 실제 preview processing 생략
-    // 입력: request/tier/cancellationToken: contract 일치를 위한 미사용 context
-    // 출력: test 전용 Cancelled 오류
-    [[nodiscard]] core::orchestration::PreviewPipelineResult render(const core::orchestration::PreviewRequest&,
-                                                                    core::orchestration::PreviewTier,
-                                                                    const core::types::CancellationToken&) override
+    // 입력: cancellationToken: test 종료와 다음 request의 취소 신호
+    // 출력: 실제 pixel 처리 없이 취소까지 유지되는 pending request
+    [[nodiscard]] core::orchestration::PreviewPipelineResult render(
+        const core::orchestration::PreviewRequest&,
+        core::orchestration::PreviewTier,
+        const core::types::CancellationToken& token) override
     {
+        while (!token.isCancellationRequested())
+        {
+            QThread::msleep(1);
+        }
         return core::orchestration::PreviewPipelineResult::failure(
             {core::types::ErrorCode::Cancelled, QStringLiteral("Activity test does not render previews.")});
     }
@@ -76,6 +83,78 @@ public:
               catalogEditorFacade, catalogEditorFacade, catalogEditorFacade, catalogEditorFacade, catalogEditorFacade))
     {}
 
+    // 목적: Activity 관찰 전에 source 검증을 끝내 Preview 외 lifecycle event 격리
+    // 입력: 없음
+    // 출력: test-owned source와 검증된 Catalog photo가 준비되면 true
+    bool preparePreview()
+    {
+        const auto path = QDir(previewDirectory.path()).filePath(QStringLiteral("activity.ARW"));
+        QFile source(path);
+        if (!previewDirectory.isValid() || !source.open(QIODevice::WriteOnly) || source.write("activity") != 8)
+        {
+            return false;
+        }
+        source.close();
+        if (!catalogOrchestrator.openCatalog(QDir(previewDirectory.path()).filePath(QStringLiteral("activity.db")))
+                 .hasValue())
+        {
+            return false;
+        }
+        const auto registered = catalogOrchestrator.registerPhoto(
+            {{path, QStringLiteral("arw"), QStringLiteral("activity.ARW"), core::types::SupportedFileKind::Raw},
+             core::types::FileScanStatus::Ready});
+        if (!registered.hasValue())
+        {
+            return false;
+        }
+        previewPhotoId = registered.value();
+        QElapsedTimer timeout;
+        timeout.start();
+        while (timeout.elapsed() < 3000)
+        {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+            const auto resolved = catalogOrchestrator.resolvePhoto(previewPhotoId);
+            if (resolved.hasValue() && core::types::hasSourceContentHash(resolved.value().photo.fingerprint))
+            {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+                return true;
+            }
+            QThread::msleep(1);
+        }
+        return false;
+    }
+
+    // 목적: 실제 owner가 수락한 pending Preview identity를 test에 제공
+    // 입력: 없음
+    // 출력: immutable typed started가 발행된 request ID 또는 실패
+    std::optional<core::client::PreviewRequestId> startPreview()
+    {
+        if (!editorOrchestrator.selectCatalogPhoto(previewPhotoId, QSize{640, 480}).hasValue())
+        {
+            return std::nullopt;
+        }
+        editorOrchestrator.beginEdit();
+        auto params = editorOrchestrator.state().params;
+        params.exposureEv += 0.1F;
+        if (!editorOrchestrator.updateDevelopParams(params, QSize{640, 480}))
+        {
+            return std::nullopt;
+        }
+        const auto active = editorOrchestrator.activePreviewContext(core::client::PreviewFrameRole::Normal);
+        return active ? std::optional{active->requestId} : std::nullopt;
+    }
+
+    // 목적: 실제 accepted ID로 pipeline 완료를 전달하고 대기 중 fake worker 정리
+    // 입력: requestId: startPreview가 받은 owner-issued identity
+    // 출력: Core를 거쳐 typed terminal이 발행되고 worker 취소
+    void completePreview(core::client::PreviewRequestId requestId)
+    {
+        emit previewOrchestrator.previewCompleted(requestId.value);
+        previewOrchestrator.cancelPreview(requestId.value);
+    }
+
+    QTemporaryDir previewDirectory;
+    core::types::PhotoId previewPhotoId;
     core::orchestration::PreviewOrchestrator previewOrchestrator;
     core::orchestration::CatalogOrchestrator catalogOrchestrator;
     core::orchestration::CatalogThumbnailOrchestrator catalogThumbnailOrchestrator;
@@ -180,6 +259,7 @@ TEST(QtActivityAdapterTest, DeliversInitialEmptySnapshotAsynchronouslyOnQtContex
 TEST(QtActivityAdapterTest, PreservesPreviewStartAndTerminalOrdering)
 {
     ActivityAdapterContext context;
+    ASSERT_TRUE(context.preparePreview());
     std::vector<core::client::ActivityEvent> events;
     const core::client::ActivitySubscriptionResult subscription = context.activityAdapter->subscribeToActivities(
         [&events](const core::client::ActivityEvent& event) { events.push_back(event); });
@@ -187,14 +267,15 @@ TEST(QtActivityAdapterTest, PreservesPreviewStartAndTerminalOrdering)
     ASSERT_TRUE(waitForActivityEvents(events, 1));
     events.clear();
 
-    context.editorOrchestrator.previewStarted(41);
-    context.editorOrchestrator.previewCompleted(41);
+    const auto requestId = context.startPreview();
+    ASSERT_TRUE(requestId);
+    context.completePreview(*requestId);
     EXPECT_TRUE(events.empty());
     ASSERT_TRUE(waitForActivityEvents(events, 2));
 
     ASSERT_EQ(2U, events.size());
     ASSERT_EQ(1U, events[0].activeActivities.size());
-    EXPECT_EQ(core::client::ActivityId({core::client::ActivityKind::Preview, 41}),
+    EXPECT_EQ(core::client::ActivityId({core::client::ActivityKind::Preview, requestId->value}),
               events[0].activeActivities.front().id);
     EXPECT_TRUE(events[0].activeActivities.front().canCancel);
     EXPECT_FALSE(events[0].terminal.has_value());
@@ -330,6 +411,7 @@ TEST(QtActivityAdapterTest, ProjectsFolderImportTerminalAfterCatalogPersistence)
 TEST(QtActivityAdapterTest, UnsubscribeAndAdapterDestructionSuppressQueuedCallbacks)
 {
     ActivityAdapterContext context;
+    ASSERT_TRUE(context.preparePreview());
     std::vector<core::client::ActivityEvent> events;
     const core::client::ActivitySubscriptionResult subscription = context.activityAdapter->subscribeToActivities(
         [&events](const core::client::ActivityEvent& event) { events.push_back(event); });
@@ -337,7 +419,7 @@ TEST(QtActivityAdapterTest, UnsubscribeAndAdapterDestructionSuppressQueuedCallba
     core::client::ActivitySubscriptionHandle handle = subscription.value();
 
     handle->unsubscribe();
-    context.editorOrchestrator.previewStarted(9);
+    ASSERT_TRUE(context.startPreview());
     QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
     EXPECT_TRUE(events.empty());
     EXPECT_FALSE(handle->isActive());
@@ -355,6 +437,7 @@ TEST(QtActivityAdapterTest, UnsubscribeAndAdapterDestructionSuppressQueuedCallba
 TEST(QtActivityAdapterTest, MainWindowConsumesActivitySnapshotInStatusBar)
 {
     ActivityAdapterContext context;
+    ASSERT_TRUE(context.preparePreview());
     core::orchestration::ExportOrchestrator exportOrchestrator(
         std::make_unique<core::orchestration::FileExportPipeline>(::flexraw::test::testPathIdentityService()));
     QTemporaryDir directory;
@@ -364,8 +447,13 @@ TEST(QtActivityAdapterTest, MainWindowConsumesActivitySnapshotInStatusBar)
     settings::QtWorkerProfileSettingsAdapter workerProfiles(applicationSettings);
     settings::QtExportSettingsAdapter exportDefaults(applicationSettings);
     export_::QtExportClientAdapter exportAdapter(exportOrchestrator, workerProfiles);
-    MainWindow window(
-        context.catalogEditorFacade, exportAdapter, exportAdapter, exportDefaults, applicationSettings, workerProfiles);
+    MainWindow window(context.catalogEditorFacade,
+                      ::flexraw::ui::test_support::emptyPresetClient(),
+                      exportAdapter,
+                      exportAdapter,
+                      exportDefaults,
+                      applicationSettings,
+                      workerProfiles);
     QLabel* label = window.findChild<QLabel*>(QStringLiteral("activityStatusLabel"));
     QProgressBar* progress = window.findChild<QProgressBar*>(QStringLiteral("activityProgressBar"));
     QToolButton* cancelButton = window.findChild<QToolButton*>(QStringLiteral("cancelActivityButton"));
@@ -377,26 +465,28 @@ TEST(QtActivityAdapterTest, MainWindowConsumesActivitySnapshotInStatusBar)
     EXPECT_TRUE(progress->isHidden());
     EXPECT_TRUE(cancelButton->isHidden());
 
-    context.editorOrchestrator.previewStarted(73);
+    const auto first = context.startPreview();
+    ASSERT_TRUE(first);
     QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
     EXPECT_FALSE(label->isHidden());
     EXPECT_FALSE(progress->isHidden());
     EXPECT_FALSE(cancelButton->isHidden());
     EXPECT_EQ(QObject::tr("Rendering preview..."), label->text());
 
-    context.editorOrchestrator.previewCompleted(73);
+    context.completePreview(*first);
     QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
     EXPECT_FALSE(label->isHidden());
     EXPECT_FALSE(progress->isHidden());
     EXPECT_TRUE(cancelButton->isHidden());
 
-    context.editorOrchestrator.previewStarted(74);
+    const auto second = context.startPreview();
+    ASSERT_TRUE(second);
     QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
     EXPECT_FALSE(label->isHidden());
     EXPECT_FALSE(progress->isHidden());
     EXPECT_EQ(QObject::tr("Rendering preview..."), label->text());
 
-    context.editorOrchestrator.previewCompleted(74);
+    context.completePreview(*second);
     QElapsedTimer hideTimeout;
     hideTimeout.start();
     while (!label->isHidden() && hideTimeout.elapsed() < 1500)

@@ -26,9 +26,9 @@ public:
     // 출력: widget repaint 예약
     void setHistogram(const core::develop::ImageHistogram& histogram);
 
-    // 목적: histogram 양쪽 indicator에 shadow/highlight clipping 비율 표시
-    // 입력: clipping: shadow/highlight/전체 preview pixel 수
-    // 출력: indicator text, tooltip과 활성 색상 갱신
+    // 목적: histogram 양쪽 indicator에 shadow/highlight hard·near clipping 상태 표시
+    // 입력: clipping: hard·near shadow/highlight와 전체 preview pixel 수
+    // 출력: indicator text, tooltip, 접근성 설명과 상태 style 갱신
     void setClippingSummary(const core::develop::ClippingSummary& clipping);
 
     // 목적: 조정된 preview의 Final clipping 분석을 기다리는 상태 표시
@@ -53,7 +53,7 @@ protected:
     void paintEvent(QPaintEvent* event) override;
 
 private:
-    // 목적: 현재 clipping summary를 고정형 Shadow/Highlight indicator에 투영
+    // 목적: 현재 clipping summary를 상태가 드러나는 고정형 Shadow/Highlight indicator에 투영
     // 입력: 없음
     // 출력: text, tooltip, palette와 clippingActive property 갱신
     void updateClippingIndicators();

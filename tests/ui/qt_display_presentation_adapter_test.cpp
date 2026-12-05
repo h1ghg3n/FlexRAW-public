@@ -103,7 +103,7 @@ TEST(QtDisplayPresentationAdapterTest, AppliesValidProfileAndCachesCurrentGenera
     EXPECT_EQ(presented, adapter.presentedFrame(DisplayPresentationSlot::Current));
 }
 
-TEST(QtDisplayPresentationAdapterTest, TargetChangeReprojectsRetainedCurrentAndComparisonFrames)
+TEST(QtDisplayPresentationAdapterTest, TargetChangeReprojectsAllRetainedPreviewFrames)
 {
     FakeDisplayProfileService service;
     service.targets = {{{"display-a"}, {0, 0, 1920, 1080}, true}, {{"display-b"}, {1920, 0, 3840, 1080}, false}};
@@ -116,6 +116,8 @@ TEST(QtDisplayPresentationAdapterTest, TargetChangeReprojectsRetainedCurrentAndC
     ASSERT_TRUE(adapter.setScreen(currentScreen()));
     const QImage current = adapter.presentFrame(DisplayPresentationSlot::Current, frame(20, 40, 60, 1));
     const QImage comparison = adapter.presentFrame(DisplayPresentationSlot::Comparison, frame(90, 70, 50, 2));
+    const QImage cropEditing = adapter.presentFrame(DisplayPresentationSlot::CropEditing, frame(15, 35, 55, 3));
+    const QImage detail = adapter.presentFrame(DisplayPresentationSlot::Detail, frame(65, 85, 105, 4));
     const std::uint64_t firstGeneration = adapter.presentationGeneration();
 
     selected = platform::DisplayTargetId{"display-b"};
@@ -125,6 +127,36 @@ TEST(QtDisplayPresentationAdapterTest, TargetChangeReprojectsRetainedCurrentAndC
     EXPECT_EQ("display-b", adapter.targetId()->bytes);
     EXPECT_EQ(current, adapter.presentedFrame(DisplayPresentationSlot::Current));
     EXPECT_EQ(comparison, adapter.presentedFrame(DisplayPresentationSlot::Comparison));
+    EXPECT_EQ(cropEditing, adapter.presentedFrame(DisplayPresentationSlot::CropEditing));
+    EXPECT_EQ(detail, adapter.presentedFrame(DisplayPresentationSlot::Detail));
+}
+
+TEST(QtDisplayPresentationAdapterTest, EditableToolHasIndependentRetainedIccSlotAndPreservesExistingOrdinals)
+{
+    EXPECT_EQ(0, static_cast<int>(DisplayPresentationSlot::Current));
+    EXPECT_EQ(3, static_cast<int>(DisplayPresentationSlot::Detail));
+    FakeDisplayProfileService service;
+    service.targets = {{{"display-a"}, {0, 0, 1920, 1080}, true}, {{"display-b"}, {1920, 0, 3840, 1080}, false}};
+    service.profiles.emplace(
+        "display-a", platform::DisplayProfileSnapshot{{"display-a"}, profileBytes(QColorSpace(QColorSpace::SRgb))});
+    service.profiles.emplace(
+        "display-b", platform::DisplayProfileSnapshot{{"display-b"}, profileBytes(QColorSpace(QColorSpace::AdobeRgb))});
+    std::optional<platform::DisplayTargetId> selected = platform::DisplayTargetId{"display-a"};
+    QtDisplayPresentationAdapter adapter(
+        &service, [&selected](const QScreen&, const platform::IDisplayProfileService&) { return selected; });
+    ASSERT_TRUE(adapter.setScreen(currentScreen()));
+    const auto normal = adapter.presentFrame(DisplayPresentationSlot::Current, frame(20, 80, 160, 1));
+    const auto tool = adapter.presentFrame(DisplayPresentationSlot::EditableTool, frame(190, 45, 25, 9));
+    EXPECT_NE(normal, tool);
+    selected = platform::DisplayTargetId{"display-b"};
+    ASSERT_TRUE(adapter.setScreen(currentScreen()));
+    EXPECT_FALSE(adapter.presentedFrame(DisplayPresentationSlot::EditableTool).isNull());
+    EXPECT_NE(tool, adapter.presentedFrame(DisplayPresentationSlot::EditableTool));
+    const auto transformedNormal = adapter.presentedFrame(DisplayPresentationSlot::Current);
+    EXPECT_NE(normal, transformedNormal);
+    adapter.clearFrame(DisplayPresentationSlot::EditableTool);
+    EXPECT_TRUE(adapter.presentedFrame(DisplayPresentationSlot::EditableTool).isNull());
+    EXPECT_EQ(transformedNormal, adapter.presentedFrame(DisplayPresentationSlot::Current));
 }
 
 TEST(QtDisplayPresentationAdapterTest, InvalidProfileFailsOpenToNeutralSrgbFrame)

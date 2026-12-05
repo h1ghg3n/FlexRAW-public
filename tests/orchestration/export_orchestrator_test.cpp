@@ -511,6 +511,34 @@ TEST(FileExportPipelineTest, PrefersExplicitRasterDevelopOverPersistedState)
     EXPECT_EQ(explicitParams, *prepared.value().items.constFirst().request.developParams);
 }
 
+TEST(FileExportPipelineTest, AppliesCommittedCropToRasterArtifact)
+{
+    (void)test::application();
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const QString sourcePath = QDir(directory.path()).filePath(QStringLiteral("source.png"));
+    const QString outputPath = QDir(directory.path()).filePath(QStringLiteral("cropped.png"));
+    QImage source(QSize(4, 4), QImage::Format_RGBA8888);
+    source.fill(Qt::darkGreen);
+    ASSERT_TRUE(source.save(sourcePath));
+
+    ExportFileRequest item = std::get<ExportFileRequest>(makeFileRequest(sourcePath));
+    item.outputPath = outputPath;
+    item.options.format = export_::RasterExportFormat::Png;
+    item.options.includeMetadata = false;
+    item.developParams = types::DevelopParams{};
+    item.developParams->crop = {0.25, 0.25, 0.75, 0.75};
+    FileExportPipeline pipeline(::flexraw::test::testPathIdentityService());
+    const types::CancellationSource cancellation;
+
+    const ExportItemResult result = pipeline.executeItem({item, std::nullopt}, cancellation.token());
+
+    ASSERT_TRUE(result.succeeded) << result.error.message.toStdString();
+    const QImage output(outputPath);
+    ASSERT_FALSE(output.isNull());
+    EXPECT_EQ(output.size(), QSize(2, 2));
+}
+
 TEST(FileExportPipelineTest, RejectsItemOutputThatTargetsAnotherItemSource)
 {
     (void)test::application();

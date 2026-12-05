@@ -13,10 +13,8 @@
 #include <utility>
 #include <vector>
 
-#include <QColorSpace>
 #include <QDir>
 #include <QFileInfo>
-#include <QImageReader>
 #include <QMutex>
 #include <QMutexLocker>
 #include <QSet>
@@ -26,11 +24,16 @@
 
 #include "catalog_database.h"
 #include "catalog_develop_repository.h"
-#include "develop_qt_adapter.h"
+#include "catalog_photo_repository.h"
+#include "compute_permit_pool.h"
+#include "develop_geometry_qt_adapter.h"
 #include "develop_validation_adapter.h"
 #include "export.h"
 #include "folder_scanner.h"
+#include "local_mask_document.h"
+#include "local_mask_export.h"
 #include "path_identity_service.h"
+#include "raster_source_qt_adapter.h"
 
 namespace flexraw::core::orchestration
 {
@@ -38,6 +41,28 @@ namespace
 {
 
 constexpr int DefaultMaximumBatchWorkers = 4;
+
+using export_::qt_adapter::DevelopComputeRunner;
+
+// 목적: Local geometry/Develop 호출 동안에만 공유 CPU lease 보유
+// 입력: pool — optional Runtime budget, token — 이 item의 cooperative cancellation
+// 출력: encode/publication 전에 lease를 반환하는 동기 callback
+DevelopComputeRunner makeDevelopRunner(ComputePermitPool* pool, types::CancellationToken token)
+{
+    if (!pool)
+    {
+        return {};
+    }
+    return [pool, token](const export_::qt_adapter::DevelopComputeWork& work) {
+        auto lease = pool->acquireUpTo(1, 1, token, ComputeWorkload::LocalExport);
+        if (!lease)
+        {
+            return develop::DevelopImageResult::failure(
+                {types::ErrorCode::Cancelled, QStringLiteral("Export compute acquisition cancelled.")});
+        }
+        return work(lease->permitCount());
+    };
+}
 
 // 목적: export pipeline 내부 오류를 project-owned CoreError로 생성
 // 입력: code: 오류 분류, message: technical 상세 message
@@ -207,7 +232,8 @@ constexpr int DefaultMaximumBatchWorkers = 4;
 // 입력: request: source, output, develop state와 encoding option
 // 출력: item 단위 성공 또는 실패 상세 결과
 [[nodiscard]] ExportItemResult exportRasterFile(const ExportFileRequest& request,
-                                                const types::CancellationToken& cancellationToken)
+                                                const types::CancellationToken& cancellationToken,
+                                                const DevelopComputeRunner& compute)
 {
     if (request.source.path.isEmpty() || request.source.path != request.source.path.trimmed())
     {
@@ -233,47 +259,18 @@ constexpr int DefaultMaximumBatchWorkers = 4;
             makeError(types::ErrorCode::PermissionDenied, QStringLiteral("Raster export input file is not readable.")));
     }
 
-    QImageReader reader(inputInfo.absoluteFilePath());
-    QImage sourceImage = reader.read();
-    if (sourceImage.isNull())
+    auto decoded = image::qt_adapter::decodeOrientedWorkingRaster(inputInfo.absoluteFilePath(), &cancellationToken);
+    if (decoded.hasError())
     {
-        return makeFailedItem(
-            request.source.path,
-            request.outputPath,
-            makeError(types::ErrorCode::DecodeFailed,
-                      QStringLiteral("Unable to decode raster export input: %1").arg(reader.errorString())));
+        return makeFailedItem(request.source.path, request.outputPath, decoded.error());
     }
-
-    if (cancellationToken.isCancellationRequested())
-    {
-        return makeFailedItem(request.source.path, request.outputPath, makeCancelledError());
-    }
-
-    if (sourceImage.colorSpace().isValid())
-    {
-        sourceImage = sourceImage.convertedToColorSpace(QColorSpace(QColorSpace::SRgb));
-    }
-    else
-    {
-        sourceImage.setColorSpace(QColorSpace(QColorSpace::SRgb));
-    }
-
-    if (sourceImage.isNull())
-    {
-        return makeFailedItem(request.source.path,
-                              request.outputPath,
-                              makeError(types::ErrorCode::DecodeFailed,
-                                        QStringLiteral("Unable to convert raster export input to sRGB.")));
-    }
-
-    if (cancellationToken.isCancellationRequested())
-    {
-        return makeFailedItem(request.source.path, request.outputPath, makeCancelledError());
-    }
+    QImage sourceImage = std::move(decoded.value().image);
 
     if (request.developParams.has_value())
     {
-        const develop::DevelopImageResult developed = develop::qt_adapter::apply(sourceImage, *request.developParams);
+        const develop::DevelopImageResult developed = export_::qt_adapter::runDevelopCompute(compute, [&](int granted) {
+            return geometry::qt_adapter::applyDevelopGeometry(sourceImage, *request.developParams, granted);
+        });
         if (developed.hasError())
         {
             return makeFailedItem(request.source.path, request.outputPath, developed.error());
@@ -296,10 +293,11 @@ constexpr int DefaultMaximumBatchWorkers = 4;
 // 출력: item 단위 성공 또는 실패 상세 결과
 [[nodiscard]] ExportItemResult exportRawFile(const ExportFileRequest& request,
                                              const types::DevelopParams& params,
-                                             const types::CancellationToken& cancellationToken)
+                                             const types::CancellationToken& cancellationToken,
+                                             const DevelopComputeRunner& compute)
 {
-    const export_::RasterExportResult exported =
-        export_::writeRawImage(request.source.path, params, request.outputPath, request.options, &cancellationToken);
+    const export_::RasterExportResult exported = export_::writeRawImage(
+        request.source.path, params, request.outputPath, request.options, &cancellationToken, compute);
     if (exported.hasError())
     {
         return makeFailedItem(request.source.path, request.outputPath, exported.error());
@@ -309,62 +307,110 @@ constexpr int DefaultMaximumBatchWorkers = 4;
                              QFileInfo(request.outputPath).absoluteFilePath());
 }
 
-// 목적: caller override 또는 catalog에서 file source의 develop state 확정
-// 입력: sourcePath: catalog photo path, overrideParams: caller snapshot, repository: optional catalog repository
-// 출력: 검증된 develop state 또는 catalog/parameter 오류
-[[nodiscard]] types::Result<types::DevelopParams, types::CoreError> resolveDevelopParams(
-    const QString& sourcePath,
-    const std::optional<types::DevelopParams>& overrideParams,
-    const catalog::CatalogDevelopRepository* repository)
+// Prepare 이후 실행이 Catalog를 다시 조회하지 않도록 recipe와 source baseline을 함께 소유합니다.
+struct ResolvedExportRecipe
 {
-    if (overrideParams.has_value())
-    {
-        return develop::validateDevelopParams(*overrideParams);
-    }
+    types::DevelopRecipe recipe;
+    std::optional<types::SourceReadBinding> binding;
+    bool applyDevelop{false};
+};
+using ResolvedExportRecipeResult = types::Result<ResolvedExportRecipe, types::CoreError>;
 
-    if (repository == nullptr)
+// 목적: 전체 저장 recipe와 caller snapshot을 한 번 해석하고 source baseline을 캡처
+// 입력: file request, optional 열린 Catalog; 실행 중 Catalog 재조회 없음
+// 출력: immutable recipe/binding 또는 typed 오류
+[[nodiscard]] ResolvedExportRecipeResult resolveDevelopParams(const ExportFileRequest& request,
+                                                              catalog::CatalogDatabase* database)
+{
+    if (request.developParams && request.recipeOverride)
     {
-        return types::Result<types::DevelopParams, types::CoreError>::success({});
+        return ResolvedExportRecipeResult::failure(
+            makeError(types::ErrorCode::InvalidArgument, QStringLiteral("Export overrides are mutually exclusive.")));
     }
-
-    const catalog::CatalogDevelopParamsResult storedParams =
-        repository->loadParams(QFileInfo(sourcePath).absoluteFilePath());
-    if (storedParams.hasError())
+    ResolvedExportRecipe resolved;
+    resolved.applyDevelop = request.source.kind == types::SupportedFileKind::Raw || request.recipeOverride ||
+                            request.developParams || !request.catalogPath.isEmpty();
+    if (database != nullptr)
     {
-        return types::Result<types::DevelopParams, types::CoreError>::failure(storedParams.error());
+        catalog::CatalogPhotoRepository photos(*database);
+        const auto photo = photos.findBySourcePath(QFileInfo(request.source.path).absoluteFilePath());
+        if (photo.hasError())
+        {
+            return ResolvedExportRecipeResult::failure(photo.error());
+        }
+        if (!photo.value())
+        {
+            if (!request.developParams && !request.recipeOverride &&
+                !request.useDefaultDevelopParamsWhenCatalogPhotoMissing)
+            {
+                return ResolvedExportRecipeResult::failure(makeError(
+                    types::ErrorCode::NotFound, QStringLiteral("Export source is not registered in Catalog.")));
+            }
+        }
+        else
+        {
+            catalog::CatalogDevelopRepository repository(*database);
+            const auto stored = repository.loadRecipeState(photo.value()->id);
+            if (stored.hasError())
+            {
+                return ResolvedExportRecipeResult::failure(stored.error());
+            }
+            if (stored.value())
+            {
+                resolved.recipe = stored.value()->recipe;
+                resolved.applyDevelop = true;
+            }
+            if (photo.value()->sourceState == catalog::SourceBindingState::Available &&
+                types::hasSourceContentHash(photo.value()->fingerprint))
+            {
+                resolved.binding = types::SourceReadBinding{QFileInfo(request.source.path).absoluteFilePath(),
+                                                            photo.value()->fingerprint};
+            }
+        }
     }
-
-    return types::Result<types::DevelopParams, types::CoreError>::success(
-        storedParams.value().value_or(types::DevelopParams{}));
+    if (request.recipeOverride)
+    {
+        resolved.recipe = *request.recipeOverride;
+    }
+    else if (request.developParams)
+    {
+        resolved.recipe.params = *request.developParams;
+    }
+    const auto validated = develop::validateDevelopParams(resolved.recipe.params);
+    if (validated.hasError())
+    {
+        return ResolvedExportRecipeResult::failure(validated.error());
+    }
+    if (develop::findLocalMaskDocumentValidationIssue(resolved.recipe.localMasks))
+    {
+        return ResolvedExportRecipeResult::failure(
+            makeError(types::ErrorCode::InvalidArgument, QStringLiteral("Export local mask document is invalid.")));
+    }
+    if (!resolved.recipe.localMasks.masks.empty() && !resolved.binding)
+    {
+        return ResolvedExportRecipeResult::failure(makeError(
+            types::ErrorCode::Conflict, QStringLiteral("Local Export requires a verified Catalog source binding.")));
+    }
+    return ResolvedExportRecipeResult::success(std::move(resolved));
 }
 
-// 목적: 단일 file request의 catalog open과 develop-state 조회를 pipeline instance 안에서 직렬화
-// 입력: request: catalog path와 optional caller override, catalogAccessMutex: shared catalog access lock
-// 출력: 검증된 develop state 또는 catalog/parameter 오류
-[[nodiscard]] types::Result<types::DevelopParams, types::CoreError> resolveFileDevelopParams(
-    const ExportFileRequest& request, QMutex& catalogAccessMutex)
+// 목적: 단일 file request의 Catalog open과 전체 recipe 조회를 직렬화
+// 입력: immutable override와 shared Catalog lock
+// 출력: 실행용 전체 recipe/source binding 또는 오류
+[[nodiscard]] ResolvedExportRecipeResult resolveFileDevelopParams(const ExportFileRequest& request,
+                                                                  QMutex& catalogAccessMutex)
 {
-    if (request.catalogPath.isEmpty() || request.developParams.has_value())
+    if (request.catalogPath.isEmpty())
     {
-        return resolveDevelopParams(request.source.path, request.developParams, nullptr);
+        return resolveDevelopParams(request, nullptr);
     }
-
     QMutexLocker lock(&catalogAccessMutex);
-    catalog::CatalogDatabaseOpenResult opened = catalog::CatalogDatabase::open(request.catalogPath);
+    auto opened = catalog::CatalogDatabase::open(request.catalogPath);
     if (opened.hasError())
     {
-        return types::Result<types::DevelopParams, types::CoreError>::failure(opened.error());
+        return ResolvedExportRecipeResult::failure(opened.error());
     }
-
-    catalog::CatalogDevelopRepository repository(*opened.value());
-    const types::Result<types::DevelopParams, types::CoreError> resolved =
-        resolveDevelopParams(request.source.path, request.developParams, &repository);
-    if (resolved.hasError() && resolved.error().code == types::ErrorCode::NotFound &&
-        request.useDefaultDevelopParamsWhenCatalogPhotoMissing)
-    {
-        return types::Result<types::DevelopParams, types::CoreError>::success(types::DevelopParams{});
-    }
-    return resolved;
+    return resolveDevelopParams(request, opened.value().get());
 }
 
 // 목적: 단일 file request의 develop state를 worker 실행 전에 확정
@@ -393,10 +439,10 @@ constexpr int DefaultMaximumBatchWorkers = 4;
         return ExportPreparationResult::failure(makeError(
             types::ErrorCode::Conflict, QStringLiteral("Export source and output paths refer to the same file.")));
     }
-    if (request.source.kind == types::SupportedFileKind::Raw || !request.catalogPath.isEmpty())
+    if (request.source.kind == types::SupportedFileKind::Raw || !request.catalogPath.isEmpty() ||
+        request.recipeOverride || request.developParams)
     {
-        const types::Result<types::DevelopParams, types::CoreError> params =
-            resolveFileDevelopParams(request, catalogAccessMutex);
+        const auto params = resolveFileDevelopParams(request, catalogAccessMutex);
         if (params.hasError())
         {
             item.preparationError = params.error();
@@ -404,7 +450,12 @@ constexpr int DefaultMaximumBatchWorkers = 4;
         else
         {
             item.request.catalogPath.clear();
-            item.request.developParams = params.value();
+            if (params.value().applyDevelop)
+            {
+                item.request.developParams = params.value().recipe.params;
+                item.request.recipeOverride = params.value().recipe;
+            }
+            item.sourceBinding = params.value().binding;
         }
     }
 
@@ -413,6 +464,13 @@ constexpr int DefaultMaximumBatchWorkers = 4;
     return ExportPreparationResult::success(std::move(prepared));
 }
 
+// 목적: 아래 immutable item 실행 leaf를 legacy single-file convenience 경로에서 재사용
+// 입력: prepared item과 cooperative token
+// 출력: typed item 결과
+[[nodiscard]] ExportItemResult executePreparedItem(const PreparedExportItem& item,
+                                                   const types::CancellationToken& cancellationToken,
+                                                   const DevelopComputeRunner& compute);
+
 // 목적: 한 file request를 decode, develop, encode 순서로 실행하고 progress 집계
 // 입력: request: 단일 file 요청, cancellationToken: 중단 상태, progress: callback, catalogAccessMutex: catalog lock
 // 출력: item 하나의 상세 report 또는 cancellation 오류
@@ -420,7 +478,8 @@ constexpr int DefaultMaximumBatchWorkers = 4;
                                                       const types::CancellationToken& cancellationToken,
                                                       const ExportProgressCallback& progress,
                                                       QMutex& catalogAccessMutex,
-                                                      const platform::IPathIdentityService& pathIdentityService)
+                                                      const platform::IPathIdentityService& pathIdentityService,
+                                                      const DevelopComputeRunner& compute)
 {
     if (progress)
     {
@@ -442,18 +501,13 @@ constexpr int DefaultMaximumBatchWorkers = 4;
         return ExportPipelineResult::failure(*error);
     }
 
-    std::optional<ExportItemResult> item;
-    if (request.source.kind == types::SupportedFileKind::Raw)
+    const auto preparation = prepareFileRequest(request, catalogAccessMutex, cancellationToken);
+    if (preparation.hasError())
     {
-        const types::Result<types::DevelopParams, types::CoreError> params =
-            resolveFileDevelopParams(request, catalogAccessMutex);
-        item = params.hasError() ? makeFailedItem(request.source.path, request.outputPath, params.error())
-                                 : exportRawFile(request, params.value(), cancellationToken);
+        return ExportPipelineResult::failure(preparation.error());
     }
-    else
-    {
-        item = exportRasterFile(request, cancellationToken);
-    }
+    std::optional<ExportItemResult> item =
+        executePreparedItem(preparation.value().items.front(), cancellationToken, compute);
 
     if (cancellationToken.isCancellationRequested())
     {
@@ -504,7 +558,8 @@ constexpr int DefaultMaximumBatchWorkers = 4;
 // 입력: item: resolved export intent, cancellationToken: cooperative cancellation 상태
 // 출력: item 단위 성공 또는 실패 상세 결과
 [[nodiscard]] ExportItemResult executePreparedItem(const PreparedExportItem& item,
-                                                   const types::CancellationToken& cancellationToken);
+                                                   const types::CancellationToken& cancellationToken,
+                                                   const DevelopComputeRunner& compute);
 
 // 목적: 명시적 file request 목록을 synchronous compatibility 경로에서 순서대로 실행
 // 입력: request: item 목록, cancellationToken: 중단 상태, progress: 누적 callback, catalogAccessMutex: lock
@@ -513,7 +568,8 @@ constexpr int DefaultMaximumBatchWorkers = 4;
                                                           const types::CancellationToken& cancellationToken,
                                                           const ExportProgressCallback& progress,
                                                           QMutex& catalogAccessMutex,
-                                                          const platform::IPathIdentityService& pathIdentityService)
+                                                          const platform::IPathIdentityService& pathIdentityService,
+                                                          const DevelopComputeRunner& compute)
 {
     const ExportPreparationResult preparation =
         prepareItemListRequest(request, cancellationToken, catalogAccessMutex, pathIdentityService);
@@ -535,7 +591,7 @@ constexpr int DefaultMaximumBatchWorkers = 4;
         {
             return makeCancelledResult();
         }
-        ExportItemResult result = executePreparedItem(item, cancellationToken);
+        ExportItemResult result = executePreparedItem(item, cancellationToken, compute);
         if (cancellationToken.isCancellationRequested())
         {
             return makeCancelledResult();
@@ -607,88 +663,110 @@ constexpr int DefaultMaximumBatchWorkers = 4;
                                                             const types::CancellationToken& cancellationToken)
 {
     std::unique_ptr<QMutexLocker<QMutex>> catalogLock;
-    catalog::CatalogDatabasePtr catalogDatabase;
-    std::unique_ptr<catalog::CatalogDevelopRepository> repository;
+    catalog::CatalogDatabasePtr database;
     std::optional<types::CoreError> catalogError;
-    const bool containsRaw = std::any_of(entries.cbegin(), entries.cend(), [](const catalog::CatalogEntry& entry) {
-        return entry.file.kind == types::SupportedFileKind::Raw;
-    });
-    if (containsRaw && !request.catalogPath.isEmpty() && !request.developParams.has_value())
+    if (!request.catalogPath.isEmpty())
     {
         catalogLock = std::make_unique<QMutexLocker<QMutex>>(&catalogAccessMutex);
-        catalog::CatalogDatabaseOpenResult opened = catalog::CatalogDatabase::open(request.catalogPath);
+        auto opened = catalog::CatalogDatabase::open(request.catalogPath);
         if (opened.hasError())
         {
             catalogError = opened.error();
         }
         else
         {
-            catalogDatabase = std::move(opened.value());
-            repository = std::make_unique<catalog::CatalogDevelopRepository>(*catalogDatabase);
+            database = std::move(opened.value());
         }
     }
-
     QVector<PreparedExportItem> items;
     items.reserve(entries.size());
-    for (const catalog::CatalogEntry& entry : entries)
+    for (const auto& entry : entries)
     {
         if (cancellationToken.isCancellationRequested())
         {
             break;
         }
-
         PreparedExportItem item{{entry.file,
                                  makeBatchOutputPath(entry.file, outputFolder, request.options.format),
                                  {},
-                                 {},
+                                 request.developParams,
                                  request.options},
                                 {}};
-        if (entry.file.kind == types::SupportedFileKind::Raw)
+        // 미등록 Raster는 기존 folder scan의 default 처리 의미를 유지합니다.
+        item.request.useDefaultDevelopParamsWhenCatalogPhotoMissing = entry.file.kind != types::SupportedFileKind::Raw;
+        if (catalogError)
         {
-            if (catalogError.has_value())
+            item.preparationError = *catalogError;
+        }
+        else
+        {
+            const auto resolved = resolveDevelopParams(item.request, database.get());
+            if (resolved.hasError())
             {
-                item.preparationError = *catalogError;
+                item.preparationError = resolved.error();
             }
             else
             {
-                const types::Result<types::DevelopParams, types::CoreError> params =
-                    resolveDevelopParams(entry.file.path, request.developParams, repository.get());
-                if (params.hasError())
+                if (resolved.value().applyDevelop)
                 {
-                    item.preparationError = params.error();
+                    item.request.developParams = resolved.value().recipe.params;
+                    item.request.recipeOverride = resolved.value().recipe;
                 }
-                else
-                {
-                    item.request.developParams = params.value();
-                }
+                item.sourceBinding = resolved.value().binding;
             }
-        }
-        else if (request.developParams.has_value())
-        {
-            item.request.developParams = request.developParams;
         }
         items.push_back(std::move(item));
     }
     return items;
 }
 
+// 목적: 검증된 nonempty recipe를 기존 저장 leaf에 전달하고 item 결과 조립
+// 입력: immutable prepared recipe/binding과 cooperative token
+// 출력: mask 계산/저장 성공 또는 typed item failure
+[[nodiscard]] ExportItemResult executeLocalMaskItem(const PreparedExportItem& item,
+                                                    const types::CancellationToken& cancellationToken,
+                                                    const DevelopComputeRunner& compute)
+{
+    if (!item.sourceBinding)
+    {
+        return makeFailedItem(item.request.source.path,
+                              item.request.outputPath,
+                              makeError(types::ErrorCode::Conflict, QStringLiteral("Local Export binding is absent.")));
+    }
+    const auto result = export_::writeLocalMaskImage(item.request.source,
+                                                     *item.request.recipeOverride,
+                                                     *item.sourceBinding,
+                                                     item.request.outputPath,
+                                                     item.request.options,
+                                                     &cancellationToken,
+                                                     compute);
+    return result.hasError() ? makeFailedItem(item.request.source.path, item.request.outputPath, result.error())
+                             : makeSucceededItem(item.request.source.path, item.request.outputPath);
+}
+
 // 목적: 준비된 batch item 하나를 해당 RAW 또는 raster domain pipeline에 전달
 // 입력: item: source/output/develop 준비값, options: 공통 encoding option
 // 출력: item 단위 성공 또는 실패 상세 결과
 [[nodiscard]] ExportItemResult executePreparedItem(const PreparedExportItem& item,
-                                                   const types::CancellationToken& cancellationToken)
+                                                   const types::CancellationToken& cancellationToken,
+                                                   const DevelopComputeRunner& compute)
 {
     if (item.preparationError.has_value())
     {
         return makeFailedItem(item.request.source.path, item.request.outputPath, *item.preparationError);
     }
 
+    if (item.request.recipeOverride && !item.request.recipeOverride->localMasks.masks.empty())
+    {
+        return executeLocalMaskItem(item, cancellationToken, compute);
+    }
+
     if (item.request.source.kind == types::SupportedFileKind::Raw)
     {
         return exportRawFile(
-            item.request, item.request.developParams.value_or(types::DevelopParams{}), cancellationToken);
+            item.request, item.request.developParams.value_or(types::DevelopParams{}), cancellationToken, compute);
     }
-    return exportRasterFile(item.request, cancellationToken);
+    return exportRasterFile(item.request, cancellationToken, compute);
 }
 
 // 목적: folder scan, output validation과 item별 develop state를 실행 전 준비
@@ -750,7 +828,8 @@ constexpr int DefaultMaximumBatchWorkers = 4;
                                                        const types::CancellationToken& cancellationToken,
                                                        const ExportProgressCallback& progress,
                                                        QMutex& catalogAccessMutex,
-                                                       const platform::IPathIdentityService& pathIdentityService)
+                                                       const platform::IPathIdentityService& pathIdentityService,
+                                                       const DevelopComputeRunner& compute)
 {
     const ExportPreparationResult preparation =
         prepareBatchRequest(request, cancellationToken, catalogAccessMutex, pathIdentityService);
@@ -792,7 +871,7 @@ constexpr int DefaultMaximumBatchWorkers = 4;
         }
 
         const PreparedExportItem& preparedItem = preparedItems.at(index);
-        ExportItemResult item = executePreparedItem(preparedItem, cancellationToken);
+        ExportItemResult item = executePreparedItem(preparedItem, cancellationToken, compute);
         if (cancellationToken.isCancellationRequested())
         {
             return;
@@ -839,8 +918,9 @@ constexpr int DefaultMaximumBatchWorkers = 4;
 // 목적: OS별 prospective path 비교 service를 사용하는 file-backed export pipeline 조립
 // 입력: pathIdentityService: pipeline보다 오래 살아야 하는 Platform dependency
 // 출력: source/output 충돌을 실행 전에 판정하는 pipeline
-FileExportPipeline::FileExportPipeline(const platform::IPathIdentityService& pathIdentityService) noexcept
-    : m_pathIdentityService(&pathIdentityService)
+FileExportPipeline::FileExportPipeline(const platform::IPathIdentityService& pathIdentityService,
+                                       ComputePermitPool* compute) noexcept
+    : m_pathIdentityService(&pathIdentityService), m_compute(compute)
 {}
 
 // 목적: legacy injected pipeline의 단일 file request를 기본 prepared item으로 변환
@@ -935,7 +1015,7 @@ ExportPreparationResult FileExportPipeline::prepare(const ExportRequest& request
 ExportItemResult FileExportPipeline::executeItem(const PreparedExportItem& item,
                                                  const types::CancellationToken& cancellationToken) const
 {
-    return executePreparedItem(item, cancellationToken);
+    return executePreparedItem(item, cancellationToken, makeDevelopRunner(m_compute, cancellationToken));
 }
 
 // 목적: Core domain module을 조합해 file-backed export request 처리
@@ -945,23 +1025,24 @@ ExportPipelineResult FileExportPipeline::execute(const ExportRequest& request,
                                                  const types::CancellationToken& cancellationToken,
                                                  const ExportProgressCallback& progress) const
 {
+    const auto compute = makeDevelopRunner(m_compute, cancellationToken);
     return std::visit(
         [&](const auto& typedRequest) -> ExportPipelineResult {
             using RequestType = std::decay_t<decltype(typedRequest)>;
             if constexpr (std::is_same_v<RequestType, ExportFileRequest>)
             {
                 return executeFileRequest(
-                    typedRequest, cancellationToken, progress, m_catalogAccessMutex, *m_pathIdentityService);
+                    typedRequest, cancellationToken, progress, m_catalogAccessMutex, *m_pathIdentityService, compute);
             }
             else if constexpr (std::is_same_v<RequestType, ExportBatchRequest>)
             {
                 return executeBatchRequest(
-                    typedRequest, cancellationToken, progress, m_catalogAccessMutex, *m_pathIdentityService);
+                    typedRequest, cancellationToken, progress, m_catalogAccessMutex, *m_pathIdentityService, compute);
             }
             else
             {
                 return executeItemListRequest(
-                    typedRequest, cancellationToken, progress, m_catalogAccessMutex, *m_pathIdentityService);
+                    typedRequest, cancellationToken, progress, m_catalogAccessMutex, *m_pathIdentityService, compute);
             }
         },
         request);

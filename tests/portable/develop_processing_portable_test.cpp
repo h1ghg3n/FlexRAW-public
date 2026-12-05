@@ -225,6 +225,22 @@ TEST(PortableDevelopProcessingTest, PreservesNeutralValidationErrors)
     EXPECT_EQ(DevelopProcessingErrorCode::InvalidExecutionGrant, invalidGrantResult.error().code);
 }
 
+TEST(PortableDevelopProcessingTest, ReportsCumulativeHaloForEnabledNeighborhoodStages)
+{
+    types::DevelopParams params;
+    EXPECT_EQ(0U, requiredDevelopInputHalo(params));
+
+    params.luminanceNoiseReduction = 0.25F;
+    EXPECT_EQ(1U, requiredDevelopInputHalo(params));
+
+    params.clarity = 0.5F;
+    EXPECT_EQ(2U, requiredDevelopInputHalo(params));
+
+    params.sharpeningAmount = 0.75F;
+    params.sharpeningRadius = 2.4F;
+    EXPECT_EQ(4U, requiredDevelopInputHalo(params));
+}
+
 TEST(PortableDevelopProcessingTest, MatchesLinearToSrgbReferenceAtEveryTransitionAndAdjacentFloat)
 {
     constexpr int ChannelValueCount = 256;

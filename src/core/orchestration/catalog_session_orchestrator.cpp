@@ -93,7 +93,20 @@ namespace
 // 출력: dirty/Adjustment 또는 clear 실패 시 client 오류, 전환 가능하면 빈 값
 [[nodiscard]] std::optional<client::ClientError> prepareEditorForSessionChange(client::IEditorClient& editorClient)
 {
-    const client::EditorSnapshot editor = editorClient.editorSnapshot();
+    client::EditorSnapshot editor = editorClient.editorSnapshot();
+    if (editor.localMaskDraft.has_value())
+    {
+        return client::ClientError{client::ClientErrorCode::Conflict, "Finish or cancel the local mask draft first."};
+    }
+    if ((editor.dirty || editor.adjustmentActive) && editor.persistenceMode == client::EditorPersistenceMode::AutoSave)
+    {
+        const client::EditorResult saved = editorClient.saveDevelopState();
+        if (saved.hasError())
+        {
+            return saved.error();
+        }
+        editor = saved.value();
+    }
     if (editor.dirty || editor.adjustmentActive)
     {
         return client::ClientError{client::ClientErrorCode::Conflict,

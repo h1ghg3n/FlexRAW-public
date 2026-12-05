@@ -1,5 +1,24 @@
 # FlexRAW 변경 내역
 
+## 0.4.0
+
+### 제품 기능
+
+- 자르기와 90도 단위 회전 편집을 추가하고, 프리뷰와 내보내기가 같은 기하 변환과 정확한 sampling을 사용하도록 맞췄습니다.
+- 창 크기 변경 중에도 자르기 세션과 상세 프리뷰가 이어지도록 보완했습니다.
+- 편집값을 Runtime이 자동 저장하도록 바꿨습니다.
+- 카탈로그 단위 프리셋 저장과 적용을 추가했습니다.
+- 프리뷰에 클리핑 근접 상태와 최종 클리핑 위치 overlay, 원본 픽셀 1:1 보기를 추가했습니다.
+- 가장자리 Drawer 작업 공간, 우측 Adjustments drawer와 방해 요소를 숨기는 보기 모드를 추가했습니다.
+- `Performance` 설정에서 프리뷰 CPU와 Local 내보내기 상한을 지정하고 실제 적용 상태를 확인할 수 있습니다. 두 경로는 같은 CPU 상한을 공유하며, 변경값은 재시작 후 적용됩니다.
+- 선형/원형 로컬 마스크와 Local EV를 프리뷰, 저장된 편집값과 Local 내보내기에 연결했습니다. 일반 실행에서는 비활성이며 `--local-mask-review-profile <절대 경로>`로 실행한 검수용 별도 프로필에서만 제공합니다.
+- 프리뷰와 내보내기의 래스터 입력 방향, 색 공간과 sampling 정합성을 맞췄습니다.
+
+### 검증과 배포
+
+- Windows Release/Debug, staged Desktop runtime, Linux x64 portable processing과 Linux ARM64 native processing 검증을 통과했습니다.
+- 0.4.0 binary package와 `v0.4.0` tag는 이 source의 최종 package 검증 뒤 별도로 게시합니다.
+
 ## 0.3.0
 
 ### 제품 기능

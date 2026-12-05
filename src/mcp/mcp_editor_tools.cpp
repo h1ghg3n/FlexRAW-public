@@ -64,6 +64,25 @@ constexpr auto EditorSetExposureToolName = "editor_set_exposure";
     return QStringLiteral("fingerprint_pending");
 }
 
+// 목적: Editor right-angle rotation을 stable MCP text로 변환
+// 입력: rotation: frontend-neutral rotation 값
+// 출력: snake_case rotation state
+[[nodiscard]] QString rightAngleRotationName(const core::types::RightAngleRotation rotation)
+{
+    switch (rotation)
+    {
+    case core::types::RightAngleRotation::None:
+        return QStringLiteral("none");
+    case core::types::RightAngleRotation::Clockwise90:
+        return QStringLiteral("clockwise_90");
+    case core::types::RightAngleRotation::Rotate180:
+        return QStringLiteral("rotate_180");
+    case core::types::RightAngleRotation::CounterClockwise90:
+        return QStringLiteral("counterclockwise_90");
+    }
+    return QStringLiteral("none");
+}
+
 // 목적: Editor Develop parameter 전체를 model-visible JSON object로 투영
 // 입력: params: frontend-neutral immutable parameter snapshot
 // 출력: 현재 parameter field와 white balance mode를 가진 JSON object
@@ -78,6 +97,12 @@ constexpr auto EditorSetExposureToolName = "editor_set_exposure";
     }
     return QJsonObject{
         {QStringLiteral("hsl"), hsl},
+        {QStringLiteral("right_angle_rotation"), rightAngleRotationName(params.rightAngleRotation)},
+        {QStringLiteral("crop"),
+         QJsonObject{{QStringLiteral("left"), params.crop.left},
+                     {QStringLiteral("top"), params.crop.top},
+                     {QStringLiteral("right"), params.crop.right},
+                     {QStringLiteral("bottom"), params.crop.bottom}}},
         {QStringLiteral("exposure_ev"), params.exposureEv},
         {QStringLiteral("contrast"), params.contrast},
         {QStringLiteral("highlights"), params.highlights},
@@ -128,6 +153,12 @@ constexpr auto EditorSetExposureToolName = "editor_set_exposure";
         {QStringLiteral("adjustment_active"), snapshot.adjustmentActive},
         {QStringLiteral("can_undo"), snapshot.canUndo},
         {QStringLiteral("can_redo"), snapshot.canRedo},
+        {QStringLiteral("local_masks_present"), !snapshot.sourceFixedLocalMasks.masks.empty()},
+        {QStringLiteral("local_mask_document_revision"), QString::number(snapshot.contentRevision.localMasks.value)},
+        {QStringLiteral("any_edit_active"), snapshot.anyEditActive},
+        {QStringLiteral("legacy_undo_supported"), snapshot.legacyUndoSupported},
+        {QStringLiteral("legacy_redo_supported"), snapshot.legacyRedoSupported},
+        {QStringLiteral("local_mask_mutation_available"), snapshot.localMaskMutationAvailable},
         {QStringLiteral("source_resolution"),
          QJsonObject{
              {QStringLiteral("can_accept_replacement"), snapshot.sourceResolution.canAcceptReplacement},

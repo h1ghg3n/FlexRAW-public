@@ -7,8 +7,10 @@
 #include "color_processing.h"
 #include "develop_params.h"
 #include "develop_processing.h"
+#include "geometry_processing.h"
 #include "png_artifact_publisher.h"
 #include "png_encoder.h"
+#include "portable_png_processing.h"
 #include "raw_processing.h"
 #include "raw_rgba8_bridge.h"
 #include "result.h"
@@ -26,14 +28,12 @@ enum class PortablePngRenderStage : std::uint8_t
     Publish,
 };
 
-enum class PortablePngRenderInternalErrorCode : std::uint8_t
-{
-    ImageAllocationFailed,
-};
+using PortablePngRenderInternalErrorCode = PortablePngProcessingInternalErrorCode;
 
 using PortablePngRenderCause = std::variant<PortablePngRenderInternalErrorCode,
                                             raw::RawDecodeError,
                                             raw::RawRgba8BridgeError,
+                                            geometry::GeometryProcessingError,
                                             develop::DevelopProcessingError,
                                             color::ColorProcessingError,
                                             export_::PngEncodingError,

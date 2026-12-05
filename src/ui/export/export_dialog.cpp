@@ -542,7 +542,7 @@ void ExportDialog::startExport()
 
     const ExportDialogSource& source = m_sources.constFirst();
     std::optional<core::client::EditorDevelopParams> developParams;
-    if (source.developParams.has_value())
+    if (source.developParams.has_value() && !source.recipeOverride.has_value())
     {
         developParams = core::orchestration::toClientDevelopParams(*source.developParams);
     }
@@ -551,7 +551,8 @@ void ExportDialog::startExport()
                                             toClientString(source.catalogPath),
                                             std::move(developParams),
                                             toClientOptions(options),
-                                            source.useDefaultDevelopParamsWhenCatalogPhotoMissing};
+                                            source.useDefaultDevelopParamsWhenCatalogPhotoMissing,
+                                            source.recipeOverride};
     const core::client::SubmitExportCommand command{core::client::ExportRequest{std::move(request)},
                                                     collectPlacementOptions(execution)};
     const core::client::ExportSubmissionResult submitted = m_exportClient->submitExport(command);
@@ -618,7 +619,7 @@ void ExportDialog::startItemListExport()
             resultItem->setData(OutputLocatorRole, validatedPath.value());
         }
         std::optional<core::client::EditorDevelopParams> developParams;
-        if (source.developParams.has_value())
+        if (source.developParams.has_value() && !source.recipeOverride.has_value())
         {
             developParams = core::orchestration::toClientDevelopParams(*source.developParams);
         }
@@ -627,7 +628,8 @@ void ExportDialog::startItemListExport()
                          toClientString(source.catalogPath),
                          std::move(developParams),
                          toClientOptions(options),
-                         source.useDefaultDevelopParamsWhenCatalogPhotoMissing});
+                         source.useDefaultDevelopParamsWhenCatalogPhotoMissing,
+                         source.recipeOverride});
     }
 
     if (existingOutputCount > 0 &&

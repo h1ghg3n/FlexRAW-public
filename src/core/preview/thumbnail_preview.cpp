@@ -1,12 +1,14 @@
 #include "thumbnail_preview.h"
 
-#include <QImage>
-#include <QImageReader>
-
 #include <cstdint>
 #include <limits>
 #include <span>
 #include <utility>
+
+#include <QImage>
+#include <QImageIOHandler>
+
+#include "raster_source_qt_adapter.h"
 
 namespace flexraw::core::preview {
 namespace {
@@ -144,6 +146,44 @@ namespace {
     return image.scaled(targetSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
 }
 
+// 목적: decoded RAW raster에 남은 source orientation을 반영한 full pixel geometry 계산
+// 입력: image: decoded raster와 pending orientation을 가진 RAW preview
+// 출력: orientation 적용 후 양수 width와 height
+[[nodiscard]] QSize orientedRawSourceSize(const raw::RawPreviewImage& image)
+{
+    const bool quarterTurn = image.raster.pendingOrientation() == raw::RawPreviewOrientation::Rotate90Clockwise
+        || image.raster.pendingOrientation() == raw::RawPreviewOrientation::Rotate90CounterClockwise;
+    const std::uint32_t width = quarterTurn ? image.raster.height() : image.raster.width();
+    const std::uint32_t height = quarterTurn ? image.raster.width() : image.raster.height();
+    return {static_cast<int>(width), static_cast<int>(height)};
+}
+
+// 목적: Raster의 pixel 변환과 provenance를 같은 decoder observation에서 생성
+// 입력: raster file과 optional downscale target
+// 출력: 실제 적용한 EXIF orientation/full grid 또는 typed 오류
+PreviewSourceImageResult loadRasterSourceWithGrid(const types::FileDescriptor& file, std::optional<QSize> target)
+{
+    if (file.kind != types::SupportedFileKind::RasterImage || (target && !isValidTargetSize(*target)))
+    {
+        return PreviewSourceImageResult::failure(
+            makeError(types::ErrorCode::InvalidArgument, QStringLiteral("Raster preview request is invalid.")));
+    }
+    const auto decoded = image::qt_adapter::decodeOrientedWorkingRaster(file.path);
+    if (decoded.hasError())
+    {
+        return PreviewSourceImageResult::failure(decoded.error());
+    }
+    const auto& source = decoded.value();
+    const QSize full{static_cast<int>(source.fullGeometry.width), static_cast<int>(source.fullGeometry.height)};
+    const QImage image = target ? downscalePreview(source.image, *target) : source.image;
+    const PreviewSourceGrid grid{
+        source.fullGeometry,
+        {static_cast<std::uint32_t>(image.width()), static_cast<std::uint32_t>(image.height())},
+        source.sourceOrientation,
+        true};
+    return PreviewSourceImageResult::success({image, full, grid});
+}
+
 } // namespace
 
 // 목적: LibRaw thumbnail 데이터를 UI가 표시할 QImage로 변환하고 필요 시 downscale
@@ -199,6 +239,34 @@ ThumbnailPreviewResult createStandardRawPreview(const raw::RawPreviewImage& imag
 
     return ThumbnailPreviewResult::success(
         raw::applyRawPreviewOrientation(preview.value(), image.raster.pendingOrientation()));
+}
+
+// 목적: pixel 변환을 유지하면서 원본 orientation과 full proxy mapping을 전달
+// 입력: 기존 decoded RAW 값과 target 크기
+// 출력: source grid를 포함한 Preview source; unknown flip은 grid를 비워 legacy 표시만 허용
+PreviewSourceImageResult createStandardRawPreviewSource(const raw::RawPreviewImage& image, const QSize& targetSize)
+{
+    const auto preview = createStandardRawPreview(image, targetSize);
+    if (preview.hasError())
+    {
+        return PreviewSourceImageResult::failure(preview.error());
+    }
+    const auto full = orientedRawSourceSize(image);
+    const auto proof = raw::resolveRawSourceGeometry(image.raster);
+    std::optional<PreviewSourceGrid> grid;
+    if (proof)
+    {
+        grid = PreviewSourceGrid{
+            {proof->width, proof->height},
+            {static_cast<std::uint32_t>(preview.value().width()), static_cast<std::uint32_t>(preview.value().height())},
+            proof->sourceOrientation,
+            true};
+        if (!isValidPreviewSourceGrid(*grid, grid->proxyGeometry))
+        {
+            grid.reset();
+        }
+    }
+    return PreviewSourceImageResult::success({preview.value(), full, grid});
 }
 
 // 목적: RAW 파일의 embedded thumbnail을 추출해 UI용 QImage preview 생성
@@ -258,15 +326,98 @@ ThumbnailPreviewResult loadFilePreview(const types::FileDescriptor& file, const 
             makeError(types::ErrorCode::UnsupportedFormat, QStringLiteral("Preview file format is unsupported.")));
     }
 
-    QImageReader reader(file.path);
-    const QImage image = reader.read();
+    const auto source = loadRasterSourceWithGrid(file, targetSize);
+    return source.hasError() ? ThumbnailPreviewResult::failure(source.error())
+                             : ThumbnailPreviewResult::success(source.value().image);
+}
 
-    if (image.isNull()) {
-        return ThumbnailPreviewResult::failure(
-            makeError(types::ErrorCode::DecodeFailed, QStringLiteral("Unable to decode raster image preview.")));
+// 목적: standard RAW preview와 source orientation 적용 후 full pixel geometry를 함께 생성
+// 입력: filePath: 열 RAW 파일 경로, targetSize: 최대 preview 크기
+// 출력: downscale된 image와 full source 크기 또는 구조화된 오류
+PreviewSourceImageResult loadStandardRawPreviewSource(const QString& filePath, const QSize& targetSize)
+{
+    if (!isValidTargetSize(targetSize)) {
+        return PreviewSourceImageResult::failure(
+            makeError(types::ErrorCode::InvalidArgument, QStringLiteral("Preview target size must be positive.")));
     }
 
-    return ThumbnailPreviewResult::success(downscalePreview(image, targetSize));
+    const raw::RawPreviewImageResult decoded = raw::decodeRawPreviewImage(filePath);
+    if (decoded.hasError()) {
+        return PreviewSourceImageResult::failure(decoded.error());
+    }
+
+    const PreviewSourceImageResult preview = createStandardRawPreviewSource(decoded.value(), targetSize);
+    if (preview.hasError()) {
+        return PreviewSourceImageResult::failure(preview.error());
+    }
+    return preview;
+}
+
+// 목적: catalog 파일의 preview와 정확히 확인 가능한 source pixel geometry를 함께 생성
+// 입력: file: preview를 생성할 지원 파일 정보, targetSize: 최대 preview 크기
+// 출력: downscale된 image와 optional source 크기 또는 구조화된 오류
+PreviewSourceImageResult loadFilePreviewSource(const types::FileDescriptor& file, const QSize& targetSize)
+{
+    if (file.kind == types::SupportedFileKind::RasterImage)
+    {
+        return loadRasterSourceWithGrid(file, targetSize);
+    }
+    const ThumbnailPreviewResult preview = loadFilePreview(file, targetSize);
+    if (preview.hasError()) {
+        return PreviewSourceImageResult::failure(preview.error());
+    }
+
+    return PreviewSourceImageResult::success({preview.value(), std::nullopt});
+}
+
+// 목적: bounded source-detail processing을 위해 file의 orientation 적용 full raster를 transient decode
+// 입력: file: full-resolution decode할 지원 file 정보
+// 출력: downscale하지 않은 image와 정확한 source 크기 또는 구조화된 오류
+PreviewSourceImageResult loadFullFilePreviewSource(const types::FileDescriptor& file)
+{
+    if (file.kind == types::SupportedFileKind::Raw)
+    {
+        const raw::RawPreviewImageResult decoded = raw::decodeRawPreviewImage(file.path);
+        if (decoded.hasError())
+        {
+            return PreviewSourceImageResult::failure(decoded.error());
+        }
+
+        const QSize rasterSize{
+            static_cast<int>(decoded.value().raster.width()),
+            static_cast<int>(decoded.value().raster.height()),
+        };
+        const PreviewSourceImageResult preview = createStandardRawPreviewSource(decoded.value(), rasterSize);
+        if (preview.hasError())
+        {
+            return PreviewSourceImageResult::failure(preview.error());
+        }
+        return preview;
+    }
+
+    if (file.kind != types::SupportedFileKind::RasterImage)
+    {
+        return PreviewSourceImageResult::failure(
+            makeError(types::ErrorCode::UnsupportedFormat, QStringLiteral("Preview file format is unsupported.")));
+    }
+
+    return loadRasterSourceWithGrid(file, std::nullopt);
+}
+
+// 목적: verified raster source를 Standard target에 맞게 생성
+// 입력: raster descriptor와 target
+// 출력: full outer edges를 나타내는 proxy/grid
+PreviewSourceImageResult loadStandardRasterPreviewSource(const types::FileDescriptor& file, const QSize& targetSize)
+{
+    return loadRasterSourceWithGrid(file, targetSize);
+}
+
+// 목적: verified raster source를 native Detail용으로 생성
+// 입력: raster descriptor
+// 출력: full oriented raster/grid
+PreviewSourceImageResult loadFullRasterPreviewSource(const types::FileDescriptor& file)
+{
+    return loadRasterSourceWithGrid(file, std::nullopt);
 }
 
 } // namespace flexraw::core::preview

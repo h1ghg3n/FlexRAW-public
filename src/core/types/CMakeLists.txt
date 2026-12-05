@@ -4,7 +4,12 @@ add_library(flexraw_core_types_neutral INTERFACE)
 
 target_sources(flexraw_core_types_neutral INTERFACE
     develop_params.h
+    develop_recipe.h
     hsl_params.h
+    local_mask.h
+    pixel_geometry.h
+    normalized_crop.h
+    right_angle_rotation.h
     result.h
 )
 
@@ -20,6 +25,7 @@ target_sources(flexraw_core_types PRIVATE
     file_types.h
     operation_types.h
     photo_identity.h
+    source_read_binding.h
     types.cpp
 )
 

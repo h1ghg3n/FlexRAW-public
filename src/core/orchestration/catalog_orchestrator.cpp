@@ -17,6 +17,7 @@
 #include "catalog_folder_importer.h"
 #include "catalog_path.h"
 #include "catalog_photo_repository.h"
+#include "catalog_preset_repository.h"
 #include "catalog_project_repository.h"
 #include "client_error_projection.h"
 #include "folder_scanner.h"
@@ -463,6 +464,7 @@ CatalogOrchestrator::~CatalogOrchestrator()
     cancelAllSourceRequests(false);
     m_folderImporter.reset();
     m_developRepository.reset();
+    m_presetRepository.reset();
     m_projectRepository.reset();
     m_photoRepository.reset();
     m_database.reset();
@@ -494,6 +496,7 @@ CatalogSessionResult CatalogOrchestrator::openCatalog(const QString& catalogPath
 
     m_database = std::move(opened.value());
     m_photoRepository = std::make_unique<catalog::CatalogPhotoRepository>(*m_database);
+    m_presetRepository = std::make_unique<catalog::CatalogPresetRepository>(*m_database);
     m_projectRepository = std::make_unique<catalog::CatalogProjectRepository>(*m_database);
     m_developRepository = std::make_unique<catalog::CatalogDevelopRepository>(*m_database);
     m_folderImporter = std::make_unique<catalog::CatalogFolderImporter>(*m_database);
@@ -508,6 +511,7 @@ CatalogSessionState CatalogOrchestrator::closeCatalog()
     cancelAllSourceRequests(true);
     m_folderImporter.reset();
     m_developRepository.reset();
+    m_presetRepository.reset();
     m_projectRepository.reset();
     m_photoRepository.reset();
     m_database.reset();
@@ -1178,8 +1182,84 @@ CatalogPhotoStateResult CatalogOrchestrator::saveDevelopState(types::PhotoId pho
         return CatalogPhotoStateResult::failure(*error);
     }
 
-    const catalog::CatalogDevelopSaveResult saved = m_developRepository->saveState(photoId, params, expectedRevision);
+    const auto saved = m_developRepository->patchGlobalParams(photoId, params, expectedRevision);
     return saved.hasError() ? CatalogPhotoStateResult::failure(saved.error()) : loadPhotoState(photoId);
+}
+
+// 목적: 전체 recipe를 단일 persisted revision으로 저장
+// 입력: photo identity, recipe와 expected revision
+// 출력: 저장 후 전체 photo state 또는 오류
+CatalogPhotoStateResult CatalogOrchestrator::saveDevelopRecipe(types::PhotoId photoId,
+                                                               const types::DevelopRecipe& recipe,
+                                                               types::DevelopRevision expectedRevision)
+{
+    if (const auto error = requireOpenCatalog(); error.has_value())
+    {
+        return CatalogPhotoStateResult::failure(*error);
+    }
+    const auto loaded = loadPhotoState(photoId);
+    if (loaded.hasError())
+    {
+        return loaded;
+    }
+    const auto saved = m_developRepository->saveRecipeState(photoId, recipe, expectedRevision);
+    if (saved.hasError())
+    {
+        return CatalogPhotoStateResult::failure(saved.error());
+    }
+    auto state = loaded.value();
+    state.developParams = saved.value().recipe.params;
+    state.localMasks = saved.value().recipe.localMasks;
+    state.persistedRevision = saved.value().revision;
+    return CatalogPhotoStateResult::success(std::move(state));
+}
+
+// 목적: active Catalog에 사용자 preset을 추가하거나 같은 category와 이름의 값을 갱신
+// 입력: definition: 저장할 표시 이름, category와 geometry 제외 Develop parameter
+// 출력: 저장된 preset identity 또는 session·validation·database 오류
+catalog::CatalogPresetStoreResult CatalogOrchestrator::savePreset(const preset::PresetDefinition& definition)
+{
+    if (const std::optional<types::CoreError> error = requireOpenCatalog(); error.has_value())
+    {
+        return catalog::CatalogPresetStoreResult::failure(*error);
+    }
+    return m_presetRepository->save(definition);
+}
+
+// 목적: active Catalog에서 identity로 사용자 preset 조회
+// 입력: presetId: 조회할 positive catalog-local identity
+// 출력: 저장된 preset 또는 session·validation·not-found·database 오류
+catalog::CatalogPresetLoadResult CatalogOrchestrator::loadPreset(const qint64 presetId) const
+{
+    if (const std::optional<types::CoreError> error = requireOpenCatalog(); error.has_value())
+    {
+        return catalog::CatalogPresetLoadResult::failure(*error);
+    }
+    return m_presetRepository->load(presetId);
+}
+
+// 목적: active Catalog의 사용자 preset을 정렬된 순서로 조회
+// 입력: 없음
+// 출력: category와 이름 순서의 preset 목록 또는 session·database 오류
+catalog::CatalogPresetListResult CatalogOrchestrator::listPresets() const
+{
+    if (const std::optional<types::CoreError> error = requireOpenCatalog(); error.has_value())
+    {
+        return catalog::CatalogPresetListResult::failure(*error);
+    }
+    return m_presetRepository->list();
+}
+
+// 목적: active Catalog에서 identity에 해당하는 사용자 preset 삭제
+// 입력: presetId: 삭제할 positive catalog-local identity
+// 출력: 성공 표식 또는 session·validation·not-found·database 오류
+catalog::CatalogPresetRemoveResult CatalogOrchestrator::removePreset(const qint64 presetId)
+{
+    if (const std::optional<types::CoreError> error = requireOpenCatalog(); error.has_value())
+    {
+        return catalog::CatalogPresetRemoveResult::failure(*error);
+    }
+    return m_presetRepository->remove(presetId);
 }
 
 // 목적: Qt-free command로 replacement source를 기존 Photo identity의 새 baseline으로 수용
@@ -1427,8 +1507,8 @@ bool CatalogOrchestrator::cancelSourceRequest(types::RequestId requestId)
 // 출력: 열려 있으면 빈 error, 아니면 session 오류
 std::optional<types::CoreError> CatalogOrchestrator::requireOpenCatalog() const
 {
-    if (m_database == nullptr || m_photoRepository == nullptr || m_projectRepository == nullptr ||
-        m_developRepository == nullptr || m_folderImporter == nullptr)
+    if (m_database == nullptr || m_photoRepository == nullptr || m_presetRepository == nullptr ||
+        m_projectRepository == nullptr || m_developRepository == nullptr || m_folderImporter == nullptr)
     {
         return makeSessionError(QStringLiteral("No catalog session is open."));
     }
@@ -1452,14 +1532,14 @@ CatalogPhotoStateResult CatalogOrchestrator::loadPhotoState(types::PhotoId photo
             {types::ErrorCode::NotFound, QStringLiteral("Catalog photo does not exist.")});
     }
 
-    const catalog::CatalogDevelopStateResult developState = m_developRepository->loadState(photoId);
+    const auto developState = m_developRepository->loadRecipeState(photoId);
     if (developState.hasError())
     {
         return CatalogPhotoStateResult::failure(developState.error());
     }
 
     const types::DevelopParams params =
-        developState.value().has_value() ? developState.value()->params : types::DevelopParams{};
+        developState.value().has_value() ? developState.value()->recipe.params : types::DevelopParams{};
     const types::DevelopRevision revision =
         developState.value().has_value() ? developState.value()->revision : types::DevelopRevision{0};
     return CatalogPhotoStateResult::success({
@@ -1468,6 +1548,7 @@ CatalogPhotoStateResult CatalogOrchestrator::loadPhotoState(types::PhotoId photo
         revision,
         record.value()->source.has_value() && catalog::allowsSourceProcessing(record.value()->sourceState),
         requestId,
+        developState.value().has_value() ? developState.value()->recipe.localMasks : types::LocalMaskDocument{},
     });
 }
 
@@ -1768,6 +1849,10 @@ OptionalPhotoIdResult CatalogOrchestrator::applyFingerprintResult(const ActiveFi
         break;
     }
     case FingerprintPurpose::AcceptReplacement:
+        if (const auto error = validateLocalMaskSourceTransition(job.photoId, fingerprint); error.has_value())
+        {
+            return OptionalPhotoIdResult::failure(*error);
+        }
         mutation = m_photoRepository->acceptReplacement(job.photoId, fingerprint);
         break;
     case FingerprintPurpose::RegisterReplacementAsNew:
@@ -1778,12 +1863,43 @@ OptionalPhotoIdResult CatalogOrchestrator::applyFingerprintResult(const ActiveFi
                                   : OptionalPhotoIdResult::success(created.value());
     }
     case FingerprintPurpose::RelinkSource:
+        if (const auto error = validateLocalMaskSourceTransition(job.photoId, fingerprint); error.has_value())
+        {
+            return OptionalPhotoIdResult::failure(*error);
+        }
         mutation = m_photoRepository->relinkSource(job.photoId, job.locator, fingerprint);
         break;
     }
 
     return mutation.hasError() ? OptionalPhotoIdResult::failure(mutation.error())
                                : OptionalPhotoIdResult::success(std::nullopt);
+}
+
+// 목적: nonempty local recipe를 다른 source로 자동 재적용하지 않음
+// 입력: photo identity와 새로 검증된 fingerprint
+// 출력: 동일 content일 때만 성공 또는 저장 데이터/identity 오류
+std::optional<types::CoreError> CatalogOrchestrator::validateLocalMaskSourceTransition(
+    types::PhotoId photoId, const types::SourceFingerprint& fingerprint) const
+{
+    const auto state = m_developRepository->loadRecipeState(photoId);
+    if (state.hasError())
+    {
+        return state.error();
+    }
+    if (!state.value().has_value() || state.value()->recipe.localMasks.masks.empty())
+    {
+        return std::nullopt;
+    }
+    const auto& basis = *state.value()->recipe.localMasks.sourceBasis;
+    if (!types::hasSourceContentHash(fingerprint) || fingerprint.sizeBytes != basis.sizeBytes ||
+        !std::equal(basis.sha256->begin(),
+                    basis.sha256->end(),
+                    reinterpret_cast<const std::uint8_t*>(fingerprint.sha256.constData())))
+    {
+        return types::CoreError{types::ErrorCode::Conflict,
+                                QStringLiteral("Local masks require the same verified source content.")};
+    }
+    return std::nullopt;
 }
 
 // 목적: active fingerprint request를 모두 취소하고 worker 종료 대기

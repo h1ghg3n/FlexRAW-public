@@ -1,3 +1,4 @@
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDialogButtonBox>
 #include <QDir>
@@ -45,6 +46,52 @@ TEST(EditorSettingsTest, InvalidStoredStyleFallsBackToClassic)
     EXPECT_EQ(editor::AdjustmentControlStyle::Classic, EditorSettings(storage).loadAdjustmentControlStyle());
 }
 
+TEST(EditorSettingsTest, DefaultsWorkspaceToDockedAndValidatesStoredPreferences)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    QSettings storage(QDir(directory.path()).filePath(QStringLiteral("settings.ini")), QSettings::IniFormat);
+    EditorSettings settings(storage);
+
+    EXPECT_EQ(WorkspaceLayoutMode::Docked, settings.loadWorkspaceLayoutMode());
+    EXPECT_FALSE(settings.loadReduceMotionAndEffects());
+
+    settings.saveWorkspaceLayoutMode(WorkspaceLayoutMode::EdgeDrawer);
+    settings.saveReduceMotionAndEffects(true);
+    EXPECT_EQ(WorkspaceLayoutMode::EdgeDrawer, settings.loadWorkspaceLayoutMode());
+    EXPECT_TRUE(settings.loadReduceMotionAndEffects());
+
+    storage.setValue(QStringLiteral("ui/workspaceLayoutMode"), 99);
+    EXPECT_EQ(WorkspaceLayoutMode::Docked, settings.loadWorkspaceLayoutMode());
+}
+
+TEST(EditorSettingsTest, PersistsAndValidatesDrawerWorkspaceState)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    QSettings storage(QDir(directory.path()).filePath(QStringLiteral("settings.ini")), QSettings::IniFormat);
+    EditorSettings settings(storage);
+
+    const DrawerWorkspaceState defaults = settings.loadDrawerWorkspaceState();
+    EXPECT_TRUE(defaults.catalogOpen);
+    EXPECT_TRUE(defaults.adjustmentsOpen);
+    EXPECT_EQ(280, defaults.catalogWidth);
+    EXPECT_EQ(280, defaults.adjustmentsWidth);
+    EXPECT_EQ(WorkspaceDrawer::Catalog, defaults.lastActive);
+
+    const DrawerWorkspaceState saved{false, true, 340, 300, WorkspaceDrawer::Adjustments};
+    settings.saveDrawerWorkspaceState(saved);
+    EXPECT_EQ(saved, settings.loadDrawerWorkspaceState());
+
+    storage.setValue(QStringLiteral("ui/edgeDrawer/catalogWidth"), -1);
+    storage.setValue(QStringLiteral("ui/edgeDrawer/adjustmentsWidth"), 9999);
+    storage.setValue(QStringLiteral("ui/edgeDrawer/lastActive"), 99);
+    const DrawerWorkspaceState repaired = settings.loadDrawerWorkspaceState();
+    EXPECT_EQ(280, repaired.catalogWidth);
+    EXPECT_EQ(280, repaired.adjustmentsWidth);
+    EXPECT_EQ(WorkspaceDrawer::Catalog, repaired.lastActive);
+}
+
 TEST(SettingsDialogTest, LoadsAndSavesAcceptedAdjustmentStyle)
 {
     QTemporaryDir directory;
@@ -65,6 +112,34 @@ TEST(SettingsDialogTest, LoadsAndSavesAcceptedAdjustmentStyle)
 
     EXPECT_EQ(QDialog::Accepted, dialog.result());
     EXPECT_EQ(editor::AdjustmentControlStyle::Classic, EditorSettings(storage).loadAdjustmentControlStyle());
+}
+
+TEST(SettingsDialogTest, LoadsAndSavesWorkspacePresentationPreferences)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    QSettings storage(QDir(directory.path()).filePath(QStringLiteral("settings.ini")), QSettings::IniFormat);
+    EditorSettings settings(storage);
+    settings.saveWorkspaceLayoutMode(WorkspaceLayoutMode::EdgeDrawer);
+    settings.saveReduceMotionAndEffects(true);
+    QtWorkerProfileSettingsAdapter workerProfiles(storage);
+    QtExportSettingsAdapter exportDefaults(storage);
+    SettingsDialog dialog(storage, workerProfiles, exportDefaults);
+    QComboBox* layoutMode = dialog.findChild<QComboBox*>(QStringLiteral("workspaceLayoutModeComboBox"));
+    QCheckBox* reduceMotion = dialog.findChild<QCheckBox*>(QStringLiteral("reduceMotionAndEffectsCheckBox"));
+    QDialogButtonBox* buttons = dialog.findChild<QDialogButtonBox*>();
+    ASSERT_NE(nullptr, layoutMode);
+    ASSERT_NE(nullptr, reduceMotion);
+    ASSERT_NE(nullptr, buttons);
+    EXPECT_EQ(static_cast<int>(WorkspaceLayoutMode::EdgeDrawer), layoutMode->currentData().toInt());
+    EXPECT_TRUE(reduceMotion->isChecked());
+
+    layoutMode->setCurrentIndex(layoutMode->findData(static_cast<int>(WorkspaceLayoutMode::Docked)));
+    reduceMotion->setChecked(false);
+    buttons->button(QDialogButtonBox::Ok)->click();
+
+    EXPECT_EQ(WorkspaceLayoutMode::Docked, settings.loadWorkspaceLayoutMode());
+    EXPECT_FALSE(settings.loadReduceMotionAndEffects());
 }
 
 TEST(SettingsDialogTest, PresentsReleaseInformationAndRestoresLastPage)

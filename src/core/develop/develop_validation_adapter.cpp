@@ -70,6 +70,8 @@ namespace
         return QStringLiteral("Develop HSL values must be finite and between -1.0 and 1.0.");
     case DevelopParamsValidationIssue::PointCurveOutOfRange:
         return QStringLiteral("Develop point curve values must be between -1.0 and 1.0.");
+    case DevelopParamsValidationIssue::RightAngleRotationInvalid:
+        return QStringLiteral("Develop right-angle rotation is invalid.");
     }
 
     return QStringLiteral("Develop parameters are invalid.");

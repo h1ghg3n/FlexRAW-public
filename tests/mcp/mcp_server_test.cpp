@@ -848,6 +848,7 @@ TEST(McpServerTest, ProjectsImmutableEditorSnapshotWithPrecisionSafeIdentityAndR
     editorClient.snapshot.sourceState = core::client::CatalogSourceState::Available;
     editorClient.snapshot.params.exposureEv = 0.75F;
     editorClient.snapshot.params.hsl.channels[7] = {0.5F, -0.25F, 0.75F};
+    editorClient.snapshot.params.rightAngleRotation = core::types::RightAngleRotation::CounterClockwise90;
     editorClient.snapshot.dirty = true;
     editorClient.snapshot.canUndo = true;
 
@@ -883,6 +884,9 @@ TEST(McpServerTest, ProjectsImmutableEditorSnapshotWithPrecisionSafeIdentityAndR
     EXPECT_DOUBLE_EQ(hsl[7].toObject().value(QStringLiteral("hue")).toDouble(), 0.5);
     EXPECT_DOUBLE_EQ(hsl[7].toObject().value(QStringLiteral("saturation")).toDouble(), -0.25);
     EXPECT_DOUBLE_EQ(hsl[7].toObject().value(QStringLiteral("luminance")).toDouble(), 0.75);
+    EXPECT_EQ(
+        editor.value(QStringLiteral("develop")).toObject().value(QStringLiteral("right_angle_rotation")).toString(),
+        QStringLiteral("counterclockwise_90"));
     EXPECT_TRUE(editor.value(QStringLiteral("can_undo")).toBool());
 }
 

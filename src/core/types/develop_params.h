@@ -1,6 +1,8 @@
 #pragma once
 
 #include "hsl_params.h"
+#include "normalized_crop.h"
+#include "right_angle_rotation.h"
 
 namespace flexraw::core::types
 {
@@ -42,6 +44,8 @@ struct DevelopParams
     float pointCurveMidtones{0.0F};
     float pointCurveHighlights{0.0F};
     float pointCurveWhite{0.0F};
+    RightAngleRotation rightAngleRotation{RightAngleRotation::None};
+    NormalizedCrop crop;
 
     // 목적: 두 develop parameter 집합의 모든 값을 비교
     // 입력: other: 비교할 develop parameter 값

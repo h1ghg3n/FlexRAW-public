@@ -79,6 +79,11 @@ core::orchestration::RemoteExportExecutionResult RemoteExportExecutionAdapter::e
     {
         return makeIneligible(*item.preparationError);
     }
+    if (item.request.recipeOverride && !item.request.recipeOverride->localMasks.masks.empty())
+    {
+        return makeIneligible({core::types::ErrorCode::UnsupportedFormat,
+                               QStringLiteral("Remote Worker does not support local mask recipes.")});
+    }
     if (item.request.source.kind != core::types::SupportedFileKind::Raw || !item.request.developParams.has_value())
     {
         return makeIneligible(

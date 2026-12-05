@@ -11,6 +11,7 @@
 #include "client_error.h"
 #include "client_result.h"
 #include "editor_client.h"
+#include "local_mask.h"
 #include "worker_profile_client.h"
 
 namespace flexraw::core::client
@@ -72,6 +73,15 @@ struct ExportRasterOptions
     bool operator==(const ExportRasterOptions&) const = default;
 };
 
+// 저장용 source-fixed document이며 projected geometry/active draft를 받지 않습니다.
+struct ExportRecipeSnapshot
+{
+    EditorDevelopParams params;
+    types::LocalMaskDocument sourceFixedLocalMasks;
+
+    bool operator==(const ExportRecipeSnapshot&) const = default;
+};
+
 struct ExportFileRequest
 {
     EditorSourceSnapshot source;
@@ -80,6 +90,8 @@ struct ExportFileRequest
     std::optional<EditorDevelopParams> developParams;
     ExportRasterOptions options;
     bool useDefaultDevelopParamsWhenCatalogPhotoMissing{false};
+    // Absent=Catalog/default, present+empty local=명시적 제거. developParams와 동시 지정은 InvalidArgument입니다.
+    std::optional<ExportRecipeSnapshot> recipeOverride;
 
     bool operator==(const ExportFileRequest&) const = default;
 };

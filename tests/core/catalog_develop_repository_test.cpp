@@ -122,6 +122,94 @@ TEST_F(CatalogDevelopRepositoryTest, RejectsMalformedHslWithoutReplacingPersiste
     QSqlDatabase::removeDatabase(connectionName);
 }
 
+TEST_F(CatalogDevelopRepositoryTest, RejectsMalformedCropWithoutReplacingPersistedState)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const QString path = QDir(directory.path()).filePath(QStringLiteral("crop.flexraw-catalog"));
+    auto database = CatalogDatabase::open(path);
+    ASSERT_TRUE(database.hasValue());
+    CatalogPhotoRepository photos(*database.value());
+    const auto photoId = storePhoto(photos, QStringLiteral("C:/photos/crop.raw"));
+    ASSERT_TRUE(types::isValidPhotoId(photoId));
+    CatalogDevelopRepository repository(*database.value());
+    types::DevelopParams original;
+    original.crop = {0.1, 0.2, 0.8, 0.9};
+    ASSERT_TRUE(repository.saveParams(photoId, original).hasValue());
+    auto invalid = original;
+    invalid.crop.right = invalid.crop.left;
+    EXPECT_TRUE(repository.saveParams(photoId, invalid).hasError());
+    auto loaded = repository.loadParams(photoId);
+    ASSERT_TRUE(loaded.hasValue());
+    ASSERT_TRUE(loaded.value().has_value());
+    EXPECT_EQ(*loaded.value(), original);
+
+    const QString connectionName = QStringLiteral("crop_corrupt_json");
+    {
+        auto connection = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
+        connection.setDatabaseName(path);
+        ASSERT_TRUE(connection.open());
+        for (const QString& crop :
+             {QStringLiteral("null"), QStringLiteral(R"({"left":0.8,"top":0,"right":0.2,"bottom":1})")})
+        {
+            const QString json =
+                QStringLiteral(
+                    R"({"exposureEv":0,"contrast":0,"highlights":0,"shadows":0,"whites":0,"blacks":0,"saturation":0,"vibrance":0,"crop":%1})")
+                    .arg(crop);
+            QSqlQuery query(connection);
+            query.prepare(QStringLiteral("UPDATE develop_params SET params_json = :json WHERE photo_id = :id"));
+            query.bindValue(QStringLiteral(":json"), json);
+            query.bindValue(QStringLiteral(":id"), photoId.value);
+            ASSERT_TRUE(query.exec());
+            EXPECT_TRUE(repository.loadParams(photoId).hasError()) << crop.toStdString();
+        }
+        connection.close();
+    }
+    QSqlDatabase::removeDatabase(connectionName);
+}
+
+TEST_F(CatalogDevelopRepositoryTest, RejectsMalformedRightAngleRotationWithoutReplacingPersistedState)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const QString path = QDir(directory.path()).filePath(QStringLiteral("rotation.flexraw-catalog"));
+    auto database = CatalogDatabase::open(path);
+    ASSERT_TRUE(database.hasValue());
+    CatalogPhotoRepository photos(*database.value());
+    const auto photoId = storePhoto(photos, QStringLiteral("C:/photos/rotation.raw"));
+    ASSERT_TRUE(types::isValidPhotoId(photoId));
+    CatalogDevelopRepository repository(*database.value());
+    types::DevelopParams original;
+    original.rightAngleRotation = types::RightAngleRotation::Clockwise90;
+    ASSERT_TRUE(repository.saveParams(photoId, original).hasValue());
+
+    auto invalid = original;
+    invalid.rightAngleRotation = static_cast<types::RightAngleRotation>(99);
+    EXPECT_TRUE(repository.saveParams(photoId, invalid).hasError());
+    auto loaded = repository.loadParams(photoId);
+    ASSERT_TRUE(loaded.hasValue());
+    ASSERT_TRUE(loaded.value().has_value());
+    EXPECT_EQ(*loaded.value(), original);
+
+    const QString connectionName = QStringLiteral("rotation_corrupt_json");
+    {
+        auto connection = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
+        connection.setDatabaseName(path);
+        ASSERT_TRUE(connection.open());
+        QSqlQuery query(connection);
+        query.prepare(QStringLiteral("UPDATE develop_params SET params_json = :json WHERE photo_id = :id"));
+        query.bindValue(
+            QStringLiteral(":json"),
+            QStringLiteral(
+                R"({"exposureEv":0,"contrast":0,"highlights":0,"shadows":0,"whites":0,"blacks":0,"saturation":0,"vibrance":0,"rightAngleRotation":"diagonal_45"})"));
+        query.bindValue(QStringLiteral(":id"), photoId.value);
+        ASSERT_TRUE(query.exec());
+        EXPECT_TRUE(repository.loadParams(photoId).hasError());
+        connection.close();
+    }
+    QSqlDatabase::removeDatabase(connectionName);
+}
+
 TEST_F(CatalogDevelopRepositoryTest, StoresAndLoadsCurrentDevelopParams)
 {
     QTemporaryDir directory;
@@ -160,6 +248,8 @@ TEST_F(CatalogDevelopRepositoryTest, StoresAndLoadsCurrentDevelopParams)
     params.pointCurveMidtones = 0.3F;
     params.pointCurveHighlights = -0.1F;
     params.pointCurveWhite = 0.2F;
+    params.rightAngleRotation = types::RightAngleRotation::CounterClockwise90;
+    params.crop = {0.1, 0.2, 0.8, 0.9};
 
     ASSERT_TRUE(repository.saveParams(photoId, params).hasValue());
     const CatalogDevelopParamsResult loaded = repository.loadParams(photoId);
@@ -283,6 +373,8 @@ TEST_F(CatalogDevelopRepositoryTest, LoadsLegacyDevelopParamsAsAsShotWhiteBalanc
     EXPECT_FLOAT_EQ(0.0F, loaded.value()->pointCurveMidtones);
     EXPECT_FLOAT_EQ(0.0F, loaded.value()->pointCurveHighlights);
     EXPECT_FLOAT_EQ(0.0F, loaded.value()->pointCurveWhite);
+    EXPECT_EQ(types::RightAngleRotation::None, loaded.value()->rightAngleRotation);
+    EXPECT_EQ(types::NormalizedCrop{}, loaded.value()->crop);
 }
 
 TEST_F(CatalogDevelopRepositoryTest, AppendsAndListsPhotoHistoryInStepOrder)

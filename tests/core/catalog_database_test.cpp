@@ -303,8 +303,8 @@ TEST_F(CatalogDatabaseTest, CreatesInitialSchemaForNewCatalog)
     EXPECT_TRUE(QFileInfo::exists(catalogPath));
     const CatalogSchemaVersionResult version = result.value()->schemaVersion();
     ASSERT_TRUE(version.hasValue());
-    EXPECT_EQ(11, version.value());
-    EXPECT_FALSE(QFileInfo::exists(catalogPath + QStringLiteral(".v0-to-v11.bak")));
+    EXPECT_EQ(12, version.value());
+    EXPECT_FALSE(QFileInfo::exists(catalogPath + QStringLiteral(".v0-to-v12.bak")));
 }
 
 TEST_F(CatalogDatabaseTest, ReopensExistingCatalogWithoutReapplyingSchema)
@@ -322,7 +322,7 @@ TEST_F(CatalogDatabaseTest, ReopensExistingCatalogWithoutReapplyingSchema)
     ASSERT_TRUE(secondOpen.hasValue());
     const CatalogSchemaVersionResult version = secondOpen.value()->schemaVersion();
     ASSERT_TRUE(version.hasValue());
-    EXPECT_EQ(11, version.value());
+    EXPECT_EQ(12, version.value());
 }
 
 TEST_F(CatalogDatabaseTest, PersistsCanonicalCatalogIdentityAcrossReopen)
@@ -440,7 +440,7 @@ TEST_F(CatalogDatabaseTest, RejectsAmbiguousSchemaVersionRows)
 
     ASSERT_TRUE(result.hasError());
     EXPECT_EQ(types::ErrorCode::DatabaseError, result.error().code);
-    EXPECT_FALSE(QFileInfo::exists(catalogPath + QStringLiteral(".v1-to-v11.bak")));
+    EXPECT_FALSE(QFileInfo::exists(catalogPath + QStringLiteral(".v1-to-v12.bak")));
 }
 
 TEST_F(CatalogDatabaseTest, RejectsVersionedCatalogMissingRequiredSourceTable)
@@ -455,7 +455,7 @@ TEST_F(CatalogDatabaseTest, RejectsVersionedCatalogMissingRequiredSourceTable)
 
     ASSERT_TRUE(result.hasError());
     EXPECT_EQ(types::ErrorCode::DatabaseError, result.error().code);
-    EXPECT_FALSE(QFileInfo::exists(catalogPath + QStringLiteral(".v2-to-v11.bak")));
+    EXPECT_FALSE(QFileInfo::exists(catalogPath + QStringLiteral(".v2-to-v12.bak")));
 }
 
 TEST_F(CatalogDatabaseTest, RejectsCatalogMissingRequiredUniqueKey)
@@ -476,7 +476,7 @@ TEST_F(CatalogDatabaseTest, RejectsCatalogMissingRequiredUniqueKey)
 
     ASSERT_TRUE(result.hasError());
     EXPECT_EQ(types::ErrorCode::DatabaseError, result.error().code);
-    EXPECT_FALSE(QFileInfo::exists(catalogPath + QStringLiteral(".v2-to-v11.bak")));
+    EXPECT_FALSE(QFileInfo::exists(catalogPath + QStringLiteral(".v2-to-v12.bak")));
 }
 
 TEST_F(CatalogDatabaseTest, RejectsCatalogMissingRequiredForeignKey)
@@ -498,7 +498,7 @@ TEST_F(CatalogDatabaseTest, RejectsCatalogMissingRequiredForeignKey)
 
     ASSERT_TRUE(result.hasError());
     EXPECT_EQ(types::ErrorCode::DatabaseError, result.error().code);
-    EXPECT_FALSE(QFileInfo::exists(catalogPath + QStringLiteral(".v3-to-v11.bak")));
+    EXPECT_FALSE(QFileInfo::exists(catalogPath + QStringLiteral(".v3-to-v12.bak")));
 }
 
 TEST_F(CatalogDatabaseTest, RejectsAdditionalUniqueConstraintOnManagedTable)
@@ -514,7 +514,7 @@ TEST_F(CatalogDatabaseTest, RejectsAdditionalUniqueConstraintOnManagedTable)
 
     ASSERT_TRUE(result.hasError());
     EXPECT_EQ(types::ErrorCode::DatabaseError, result.error().code);
-    EXPECT_FALSE(QFileInfo::exists(catalogPath + QStringLiteral(".v4-to-v11.bak")));
+    EXPECT_FALSE(QFileInfo::exists(catalogPath + QStringLiteral(".v4-to-v12.bak")));
 }
 
 TEST_F(CatalogDatabaseTest, RejectsAdditionalColumnOnManagedTable)
@@ -530,7 +530,7 @@ TEST_F(CatalogDatabaseTest, RejectsAdditionalColumnOnManagedTable)
 
     ASSERT_TRUE(result.hasError());
     EXPECT_EQ(types::ErrorCode::DatabaseError, result.error().code);
-    EXPECT_FALSE(QFileInfo::exists(catalogPath + QStringLiteral(".v4-to-v11.bak")));
+    EXPECT_FALSE(QFileInfo::exists(catalogPath + QStringLiteral(".v4-to-v12.bak")));
 }
 
 TEST_F(CatalogDatabaseTest, RejectsForeignApplicationIdBeforeMigration)
@@ -545,7 +545,7 @@ TEST_F(CatalogDatabaseTest, RejectsForeignApplicationIdBeforeMigration)
 
     ASSERT_TRUE(result.hasError());
     EXPECT_EQ(types::ErrorCode::DatabaseError, result.error().code);
-    EXPECT_FALSE(QFileInfo::exists(catalogPath + QStringLiteral(".v4-to-v11.bak")));
+    EXPECT_FALSE(QFileInfo::exists(catalogPath + QStringLiteral(".v4-to-v12.bak")));
 }
 
 TEST_F(CatalogDatabaseTest, RejectsTriggerOnManagedTableBeforeMigration)
@@ -562,7 +562,7 @@ TEST_F(CatalogDatabaseTest, RejectsTriggerOnManagedTableBeforeMigration)
 
     ASSERT_TRUE(result.hasError());
     EXPECT_EQ(types::ErrorCode::DatabaseError, result.error().code);
-    EXPECT_FALSE(QFileInfo::exists(catalogPath + QStringLiteral(".v4-to-v11.bak")));
+    EXPECT_FALSE(QFileInfo::exists(catalogPath + QStringLiteral(".v4-to-v12.bak")));
 }
 
 TEST_F(CatalogDatabaseTest, PreservesIndependentExtensionTableAcrossMigration)
@@ -609,7 +609,7 @@ TEST_F(CatalogDatabaseTest, MigratesVersionOneCatalogToCurrentSchema)
     ASSERT_TRUE(result.hasValue());
     const CatalogSchemaVersionResult version = result.value()->schemaVersion();
     ASSERT_TRUE(version.hasValue());
-    EXPECT_EQ(11, version.value());
+    EXPECT_EQ(12, version.value());
 }
 
 TEST_F(CatalogDatabaseTest, MigratesVersionTwoCatalogToCurrentSchema)
@@ -624,7 +624,7 @@ TEST_F(CatalogDatabaseTest, MigratesVersionTwoCatalogToCurrentSchema)
     ASSERT_TRUE(result.hasValue());
     const CatalogSchemaVersionResult version = result.value()->schemaVersion();
     ASSERT_TRUE(version.hasValue());
-    EXPECT_EQ(11, version.value());
+    EXPECT_EQ(12, version.value());
 }
 
 TEST_F(CatalogDatabaseTest, MigratesVersionThreeCatalogToCurrentSchema)
@@ -639,7 +639,7 @@ TEST_F(CatalogDatabaseTest, MigratesVersionThreeCatalogToCurrentSchema)
     ASSERT_TRUE(result.hasValue());
     const CatalogSchemaVersionResult version = result.value()->schemaVersion();
     ASSERT_TRUE(version.hasValue());
-    EXPECT_EQ(11, version.value());
+    EXPECT_EQ(12, version.value());
 }
 
 TEST_F(CatalogDatabaseTest, MigratesVersionFourPhotoIdentityWithoutChangingPhotoId)
@@ -654,7 +654,7 @@ TEST_F(CatalogDatabaseTest, MigratesVersionFourPhotoIdentityWithoutChangingPhoto
     ASSERT_TRUE(result.hasValue());
     const CatalogSchemaVersionResult version = result.value()->schemaVersion();
     ASSERT_TRUE(version.hasValue());
-    EXPECT_EQ(11, version.value());
+    EXPECT_EQ(12, version.value());
     CatalogPhotoRepository repository(*result.value());
     const CatalogPhotoRecordResult migrated = repository.findById(types::PhotoId{42});
     ASSERT_TRUE(migrated.hasValue());
@@ -731,7 +731,7 @@ TEST_F(CatalogDatabaseTest, RejectsMalformedLegacyCatalogIdentityBeforeBackup)
 
     ASSERT_TRUE(result.hasError());
     EXPECT_EQ(types::ErrorCode::DatabaseError, result.error().code);
-    EXPECT_FALSE(QFileInfo::exists(catalogPath + QStringLiteral(".v4-to-v11.bak")));
+    EXPECT_FALSE(QFileInfo::exists(catalogPath + QStringLiteral(".v4-to-v12.bak")));
 }
 
 TEST_F(CatalogDatabaseTest, CreatesVerifiedVersionedBackupBeforeMigration)
@@ -739,7 +739,7 @@ TEST_F(CatalogDatabaseTest, CreatesVerifiedVersionedBackupBeforeMigration)
     QTemporaryDir directory;
     ASSERT_TRUE(directory.isValid());
     const QString catalogPath = QDir(directory.path()).filePath(QStringLiteral("library.flexraw-catalog"));
-    const QString backupPath = catalogPath + QStringLiteral(".v4-to-v11.bak");
+    const QString backupPath = catalogPath + QStringLiteral(".v4-to-v12.bak");
     ASSERT_TRUE(createVersionFourCatalog(catalogPath));
 
     CatalogDatabaseOpenResult result = CatalogDatabase::open(catalogPath);
@@ -769,7 +769,7 @@ TEST_F(CatalogDatabaseTest, CreatesVerifiedVersionedBackupBeforeMigration)
                                               "FROM flexraw_migration_backup_metadata WHERE id = 1")));
         ASSERT_TRUE(query.next());
         EXPECT_EQ(4, query.value(0).toInt());
-        EXPECT_EQ(11, query.value(1).toInt());
+        EXPECT_EQ(12, query.value(1).toInt());
         EXPECT_GT(query.value(2).toLongLong(), 0);
         EXPECT_FALSE(query.value(3).toString().isEmpty());
         EXPECT_EQ(QStringLiteral("library.flexraw-catalog"), query.value(4).toString());
@@ -790,7 +790,7 @@ TEST_F(CatalogDatabaseTest, RejectsMigrationWhenExistingBackupIsInvalid)
     QTemporaryDir directory;
     ASSERT_TRUE(directory.isValid());
     const QString catalogPath = QDir(directory.path()).filePath(QStringLiteral("library.flexraw-catalog"));
-    const QString backupPath = catalogPath + QStringLiteral(".v4-to-v11.bak");
+    const QString backupPath = catalogPath + QStringLiteral(".v4-to-v12.bak");
     ASSERT_TRUE(createVersionFourCatalog(catalogPath));
     QFile invalidBackup(backupPath);
     ASSERT_TRUE(invalidBackup.open(QIODevice::WriteOnly));
@@ -824,7 +824,7 @@ TEST_F(CatalogDatabaseTest, ReusesVerifiedMigrationBackupWithoutOverwritingIt)
     QTemporaryDir directory;
     ASSERT_TRUE(directory.isValid());
     const QString catalogPath = QDir(directory.path()).filePath(QStringLiteral("library.flexraw-catalog"));
-    const QString backupPath = catalogPath + QStringLiteral(".v4-to-v11.bak");
+    const QString backupPath = catalogPath + QStringLiteral(".v4-to-v12.bak");
     ASSERT_TRUE(createVersionFourCatalog(catalogPath));
     CatalogDatabaseOpenResult firstMigration = CatalogDatabase::open(catalogPath);
     ASSERT_TRUE(firstMigration.hasValue());
@@ -854,8 +854,8 @@ TEST_F(CatalogDatabaseTest, RejectsSameNameBackupFromDifferentCatalogIdentity)
     ASSERT_TRUE(secondDirectory.isValid());
     const QString firstCatalogPath = QDir(firstDirectory.path()).filePath(QStringLiteral("library.flexraw-catalog"));
     const QString secondCatalogPath = QDir(secondDirectory.path()).filePath(QStringLiteral("library.flexraw-catalog"));
-    const QString firstBackupPath = firstCatalogPath + QStringLiteral(".v4-to-v11.bak");
-    const QString secondBackupPath = secondCatalogPath + QStringLiteral(".v4-to-v11.bak");
+    const QString firstBackupPath = firstCatalogPath + QStringLiteral(".v4-to-v12.bak");
+    const QString secondBackupPath = secondCatalogPath + QStringLiteral(".v4-to-v12.bak");
     ASSERT_TRUE(createVersionFourCatalog(firstCatalogPath));
     ASSERT_TRUE(createVersionFourCatalog(secondCatalogPath));
     CatalogDatabaseOpenResult firstMigration = CatalogDatabase::open(firstCatalogPath);

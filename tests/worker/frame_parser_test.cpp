@@ -77,6 +77,55 @@ TEST(FrameParserTest, PreservesIncompletePayloadAcrossReads)
     EXPECT_EQ(QByteArray(1024, 'p'), suffix.frames.front().payload);
 }
 
+TEST(FrameParserTest, EmptyFragmentPreservesIncompleteFrame)
+{
+    const QByteArray payload("payload-after-empty-fragment");
+    const QByteArray encoded = makeEncodedFrame(17, payload);
+    const qsizetype prefixBytes = ProtocolHeaderBytes + 5;
+    FrameParser parser;
+
+    const ParseFramesOutcome prefix = parser.append(encoded.first(prefixBytes));
+    ASSERT_FALSE(prefix.terminalError.has_value());
+    EXPECT_TRUE(prefix.frames.empty());
+    EXPECT_EQ(prefixBytes, parser.bufferedByteCount());
+
+    const ParseFramesOutcome empty = parser.append(QByteArrayView{});
+    ASSERT_FALSE(empty.terminalError.has_value());
+    EXPECT_TRUE(empty.frames.empty());
+    EXPECT_EQ(prefixBytes, parser.bufferedByteCount());
+
+    const ParseFramesOutcome completed = parser.append(encoded.sliced(prefixBytes));
+    ASSERT_FALSE(completed.terminalError.has_value());
+    ASSERT_EQ(1U, completed.frames.size());
+    EXPECT_EQ(17U, completed.frames.front().jobId);
+    EXPECT_EQ(payload, completed.frames.front().payload);
+    EXPECT_EQ(0, parser.bufferedByteCount());
+}
+
+TEST(FrameParserTest, ResetDiscardsIncompleteFrameBeforeFreshFrame)
+{
+    const QByteArray stale = makeEncodedFrame(23, "stale-partial-payload");
+    const QByteArray freshPayload("fresh-after-reset");
+    const QByteArray fresh = makeEncodedFrame(29, freshPayload);
+    FrameParser parser;
+
+    const ParseFramesOutcome partial = parser.append(stale.first(ProtocolHeaderBytes + 4));
+    ASSERT_FALSE(partial.terminalError.has_value());
+    EXPECT_TRUE(partial.frames.empty());
+    EXPECT_GT(parser.bufferedByteCount(), 0);
+
+    parser.reset();
+    EXPECT_EQ(0, parser.bufferedByteCount());
+    EXPECT_FALSE(parser.isTerminated());
+
+    const ParseFramesOutcome recovered = parser.append(fresh);
+    ASSERT_FALSE(recovered.terminalError.has_value());
+    ASSERT_EQ(1U, recovered.frames.size());
+    EXPECT_EQ(29U, recovered.frames.front().jobId);
+    EXPECT_EQ(freshPayload, recovered.frames.front().payload);
+    EXPECT_EQ(0, parser.bufferedByteCount());
+}
+
 TEST(FrameParserTest, RejectsOversizedHeaderBeforePayloadArrives)
 {
     QByteArray header = makeEncodedFrame(1, {}).first(ProtocolHeaderBytes);

@@ -12,6 +12,7 @@ target_sources(flexraw_core_raw_processing PRIVATE
     raw_rgba8_bridge.h
     raw_processing.cpp
     raw_processing.h
+    raw_source_geometry.cpp
 )
 
 target_include_directories(flexraw_core_raw_processing PUBLIC

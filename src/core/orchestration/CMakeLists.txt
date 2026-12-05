@@ -22,6 +22,9 @@ target_sources(flexraw_core_orchestration PRIVATE
     editor_client_projection.h
     editor_orchestrator.cpp
     editor_orchestrator.h
+    editor_local_masks.cpp
+    editor_preview_context.cpp
+    editor_editable_source.cpp
     export_contracts.h
     export_execution_port.h
     export_orchestrator.cpp
@@ -33,8 +36,11 @@ target_sources(flexraw_core_orchestration PRIVATE
     preview_orchestrator.h
     preview_pipeline.cpp
     preview_pipeline.h
+    preview_context.h
     preview_pipeline_worker.cpp
     preview_pipeline_worker.h
+    preset_orchestrator.cpp
+    preset_orchestrator.h
     qt_source_resolution_event_source.cpp
     qt_source_resolution_event_source.h
     worker_health_orchestrator.cpp
@@ -58,6 +64,7 @@ target_link_libraries(flexraw_core_orchestration
         Qt6::Gui
     PRIVATE
         flexraw_core_preview
+        flexraw_core_geometry_qt_adapter
         flexraw_core_util
         flexraw_platform_api
         Qt6::Concurrent

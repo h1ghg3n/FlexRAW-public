@@ -12,6 +12,8 @@ target_sources(flexraw_core_catalog PRIVATE
     catalog_identity.h
     catalog_develop_repository.cpp
     catalog_develop_repository.h
+    catalog_local_mask_codec.cpp
+    catalog_local_mask_codec.h
     catalog_folder_summary.h
     catalog_preset_repository.h
     catalog_folder_importer.cpp
@@ -48,6 +50,7 @@ qt_add_resources(flexraw_core_catalog catalog_migrations
           "${PROJECT_SOURCE_DIR}/resources/sql/migrations/v9__add_photo_culling.sql"
           "${PROJECT_SOURCE_DIR}/resources/sql/migrations/v10__add_photo_inclusion.sql"
           "${PROJECT_SOURCE_DIR}/resources/sql/migrations/v11__add_catalog_identity.sql"
+          "${PROJECT_SOURCE_DIR}/resources/sql/migrations/v12__add_local_masks.sql"
 )
 
 target_include_directories(flexraw_core_catalog PUBLIC
@@ -65,3 +68,5 @@ target_link_libraries(flexraw_core_catalog PUBLIC
     Qt6::Core
     Qt6::Sql
 )
+
+target_link_libraries(flexraw_core_catalog PRIVATE flexraw_core_develop_processing)

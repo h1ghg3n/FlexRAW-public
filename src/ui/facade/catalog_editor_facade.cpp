@@ -97,6 +97,24 @@ core::client::PreviewComparisonResult CatalogEditorFacade::setPreviewComparison(
     return m_editorOrchestrator->setPreviewComparison(command);
 }
 
+// 목적: full-frame crop 편집 source command를 Editor session owner에 전달
+// 입력: command: crop 편집 활성화 여부
+// 출력: 적용된 상태와 accepted request ID 또는 owner 오류
+core::client::PreviewCropEditingResult CatalogEditorFacade::setPreviewCropEditing(
+    const core::client::SetPreviewCropEditingCommand& command)
+{
+    return m_editorOrchestrator->setPreviewCropEditing(command);
+}
+
+// 목적: bounded source-detail command를 authoritative Editor owner에 전달
+// 입력: command: current Final identity와 crop-local pixel region
+// 출력: 적용된 상태와 accepted request ID 또는 stale·validation 오류
+core::client::PreviewDetailResult CatalogEditorFacade::setPreviewDetail(
+    const core::client::SetPreviewDetailCommand& command)
+{
+    return m_editorOrchestrator->setPreviewDetail(command);
+}
+
 // 목적: Qt GUI delivery context에서 initial Preview snapshot과 이후 lifecycle 구독
 // 입력: callback: immutable frame·analysis·warning·terminal consumer
 // 출력: RAII unsubscribe handle 또는 callback·thread 오류

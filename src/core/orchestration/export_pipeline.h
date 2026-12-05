@@ -6,6 +6,7 @@
 #include <QMutex>
 
 #include "export_contracts.h"
+#include "source_read_binding.h"
 
 namespace flexraw::platform
 {
@@ -14,6 +15,7 @@ class IPathIdentityService;
 
 namespace flexraw::core::orchestration
 {
+class ComputePermitPool;
 
 struct ExportProgressSnapshot
 {
@@ -31,6 +33,7 @@ struct PreparedExportItem
 {
     ExportFileRequest request;
     std::optional<types::CoreError> preparationError;
+    std::optional<types::SourceReadBinding> sourceBinding;
 };
 
 struct PreparedExport
@@ -44,6 +47,14 @@ class IExportPipeline
 {
 public:
     virtual ~IExportPipeline() = default;
+
+    // 목적: 실제 계산에 연결한 budget identity를 Runtime composition에서 확인
+    // 입력: 없음
+    // 출력: 미연결 compatibility pipeline은 nullptr
+    [[nodiscard]] virtual const ComputePermitPool* computePermitPool() const noexcept
+    {
+        return nullptr;
+    }
 
     // 목적: Catalog/scan 의존성을 worker 실행 전 immutable file item으로 해석
     // 입력: request: file 또는 batch 요청, cancellationToken: cooperative cancellation 상태
@@ -71,7 +82,16 @@ public:
     // 목적: OS별 prospective path 비교 service를 사용하는 file-backed export pipeline 조립
     // 입력: pathIdentityService: pipeline보다 오래 살아야 하는 Platform dependency
     // 출력: source/output 충돌을 실행 전에 판정하는 pipeline
-    explicit FileExportPipeline(const platform::IPathIdentityService& pathIdentityService) noexcept;
+    explicit FileExportPipeline(const platform::IPathIdentityService& pathIdentityService,
+                                ComputePermitPool* compute = nullptr) noexcept;
+
+    // 목적: 실제 geometry/Develop runner가 빌리는 pool 확인
+    // 입력: 없음
+    // 출력: pipeline보다 오래 사는 pool 또는 compatibility nullptr
+    [[nodiscard]] const ComputePermitPool* computePermitPool() const noexcept override
+    {
+        return m_compute;
+    }
 
     // 목적: file 또는 folder request를 resolved immutable item 목록으로 준비
     // 입력: request: file 또는 batch 요청, cancellationToken: cooperative cancellation 상태
@@ -94,6 +114,7 @@ public:
 
 private:
     const platform::IPathIdentityService* m_pathIdentityService;
+    ComputePermitPool* m_compute;
     mutable QMutex m_catalogAccessMutex;
 };
 

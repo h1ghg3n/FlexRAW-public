@@ -3,6 +3,8 @@
 add_library(flexraw_ui_mainwindow STATIC)
 
 target_sources(flexraw_ui_mainwindow PRIVATE
+    edge_drawer_workspace.cpp
+    edge_drawer_workspace.h
     export_source_projection.cpp
     export_source_projection.h
     mainwindow.cpp
@@ -19,7 +21,7 @@ target_link_libraries(flexraw_ui_mainwindow PUBLIC
     flexraw_core
     flexraw_core_orchestration
     flexraw_ui_catalog
-    flexraw_ui_cli
+    flexraw_ui_console
     flexraw_ui_editor
     flexraw_ui_export
     flexraw_ui_facade

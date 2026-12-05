@@ -17,6 +17,7 @@
 #include "adjustment_control.h"
 #include "histogram_widget.h"
 #include "hsl_mixer_widget.h"
+#include "preset_panel.h"
 
 namespace flexraw::ui::editor
 {
@@ -71,12 +72,13 @@ DevelopPanel::DevelopPanel(QWidget* parent) : QWidget(parent)
     auto* layout = new QVBoxLayout(this);
     auto* headerLayout = new QHBoxLayout();
     auto* titleLabel = new QLabel(tr("Adjustments"), this);
-    auto* resetButton = new QToolButton(this);
-    resetButton->setIcon(style()->standardIcon(QStyle::SP_BrowserReload));
-    resetButton->setToolTip(tr("Reset adjustments"));
+    m_resetButton = new QToolButton(this);
+    m_resetButton->setObjectName(QStringLiteral("resetDevelopButton"));
+    m_resetButton->setIcon(style()->standardIcon(QStyle::SP_BrowserReload));
+    m_resetButton->setToolTip(tr("Reset adjustments"));
     headerLayout->addWidget(titleLabel);
     headerLayout->addStretch();
-    headerLayout->addWidget(resetButton);
+    headerLayout->addWidget(m_resetButton);
     layout->addLayout(headerLayout);
 
     auto* scrollArea = new QScrollArea(this);
@@ -87,13 +89,13 @@ DevelopPanel::DevelopPanel(QWidget* parent) : QWidget(parent)
     scrollArea->setMinimumHeight(0);
     scrollArea->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Ignored);
     auto* contentWidget = new QWidget(scrollArea);
-    auto* contentLayout = new QVBoxLayout(contentWidget);
-    contentLayout->setContentsMargins({});
+    m_contentLayout = new QVBoxLayout(contentWidget);
+    m_contentLayout->setContentsMargins({});
     scrollArea->setWidget(contentWidget);
     layout->addWidget(scrollArea);
 
     m_histogramWidget = new HistogramWidget(contentWidget);
-    contentLayout->addWidget(m_histogramWidget);
+    m_contentLayout->addWidget(m_histogramWidget);
 
     auto* lightGroup = new QGroupBox(contentWidget);
     lightGroup->setObjectName(QStringLiteral("lightGroup"));
@@ -110,7 +112,7 @@ DevelopPanel::DevelopPanel(QWidget* parent) : QWidget(parent)
         lightLayout, tr("Whites"), QStringLiteral("whitesSlider"), &core::types::DevelopParams::whites);
     addNormalizedControl(
         lightLayout, tr("Blacks"), QStringLiteral("blacksSlider"), &core::types::DevelopParams::blacks);
-    contentLayout->addWidget(new CollapsibleSection(tr("Light"), lightGroup, true, contentWidget));
+    m_contentLayout->addWidget(new CollapsibleSection(tr("Light"), lightGroup, true, contentWidget));
 
     auto* colorGroup = new QGroupBox(contentWidget);
     colorGroup->setObjectName(QStringLiteral("colorGroup"));
@@ -121,10 +123,10 @@ DevelopPanel::DevelopPanel(QWidget* parent) : QWidget(parent)
         colorLayout, tr("Vibrance"), QStringLiteral("vibranceSlider"), &core::types::DevelopParams::vibrance);
     addNormalizedControl(
         colorLayout, tr("Saturation"), QStringLiteral("saturationSlider"), &core::types::DevelopParams::saturation);
-    contentLayout->addWidget(new CollapsibleSection(tr("Color"), colorGroup, false, contentWidget));
+    m_contentLayout->addWidget(new CollapsibleSection(tr("Color"), colorGroup, false, contentWidget));
 
     m_hslMixer = new HslMixerWidget(contentWidget);
-    contentLayout->addWidget(new CollapsibleSection(tr("Color Mixer"), m_hslMixer, false, contentWidget));
+    m_contentLayout->addWidget(new CollapsibleSection(tr("Color Mixer"), m_hslMixer, false, contentWidget));
     connect(m_hslMixer, &HslMixerWidget::hslChanged, this, [this](const core::types::HslParams& hsl) {
         m_params.hsl = hsl;
         m_histogramWidget->setClippingAnalysisPending();
@@ -141,7 +143,7 @@ DevelopPanel::DevelopPanel(QWidget* parent) : QWidget(parent)
         presenceLayout, tr("Clarity"), QStringLiteral("claritySlider"), &core::types::DevelopParams::clarity);
     addNormalizedControl(
         presenceLayout, tr("Dehaze"), QStringLiteral("dehazeSlider"), &core::types::DevelopParams::dehaze);
-    contentLayout->addWidget(new CollapsibleSection(tr("Presence"), presenceGroup, false, contentWidget));
+    m_contentLayout->addWidget(new CollapsibleSection(tr("Presence"), presenceGroup, false, contentWidget));
 
     auto* toneCurveGroup = new QGroupBox(contentWidget);
     toneCurveGroup->setObjectName(QStringLiteral("toneCurveGroup"));
@@ -163,7 +165,7 @@ DevelopPanel::DevelopPanel(QWidget* parent) : QWidget(parent)
                          tr("Highlights"),
                          QStringLiteral("toneCurveHighlightsSlider"),
                          &core::types::DevelopParams::toneCurveHighlights);
-    contentLayout->addWidget(new CollapsibleSection(tr("Tone Curve"), toneCurveGroup, true, contentWidget));
+    m_contentLayout->addWidget(new CollapsibleSection(tr("Tone Curve"), toneCurveGroup, true, contentWidget));
 
     auto* pointCurveGroup = new QGroupBox(contentWidget);
     pointCurveGroup->setObjectName(QStringLiteral("pointCurveGroup"));
@@ -189,7 +191,7 @@ DevelopPanel::DevelopPanel(QWidget* parent) : QWidget(parent)
                          tr("White"),
                          QStringLiteral("pointCurveWhiteSlider"),
                          &core::types::DevelopParams::pointCurveWhite);
-    contentLayout->addWidget(new CollapsibleSection(tr("Point Curve"), pointCurveGroup, false, contentWidget));
+    m_contentLayout->addWidget(new CollapsibleSection(tr("Point Curve"), pointCurveGroup, false, contentWidget));
 
     auto* detailGroup = new QGroupBox(contentWidget);
     detailGroup->setObjectName(QStringLiteral("detailGroup"));
@@ -215,11 +217,35 @@ DevelopPanel::DevelopPanel(QWidget* parent) : QWidget(parent)
                          QStringLiteral("colorNoiseReductionSlider"),
                          &core::types::DevelopParams::colorNoiseReduction,
                          0);
-    contentLayout->addWidget(new CollapsibleSection(tr("Detail"), detailGroup, false, contentWidget));
-    contentLayout->addStretch();
+    m_contentLayout->addWidget(new CollapsibleSection(tr("Detail"), detailGroup, false, contentWidget));
+    m_contentLayout->addStretch();
 
-    connect(resetButton, &QToolButton::clicked, this, &DevelopPanel::reset);
+    connect(m_resetButton, &QToolButton::clicked, this, &DevelopPanel::reset);
     updateControls();
+}
+
+// 목적: Catalog Preset section을 adjustment scroll content의 선두에 조립
+// 입력: presetPanel: MainWindow가 소유권을 전달하는 concrete Preset panel
+// 출력: 부분 drawer에서도 Preset을 포함한 전체 adjustment content scroll 가능
+void DevelopPanel::setPresetPanel(PresetPanel* const presetPanel)
+{
+    Q_ASSERT(presetPanel != nullptr);
+    m_contentLayout->insertWidget(0, presetPanel);
+}
+
+// 목적: Preset section과 scroll interaction은 유지하고 Develop adjustment control만 활성화 상태 변경
+// 입력: enabled: 현재 source에 Develop adjustment를 적용할 수 있으면 true
+// 출력: histogram, adjustment section과 reset action의 활성 상태 갱신
+void DevelopPanel::setAdjustmentControlsEnabled(const bool enabled)
+{
+    m_resetButton->setEnabled(enabled);
+    for (int index = 1; index < m_contentLayout->count(); ++index)
+    {
+        if (QWidget* const widget = m_contentLayout->itemAt(index)->widget(); widget != nullptr)
+        {
+            widget->setEnabled(enabled);
+        }
+    }
 }
 
 // 목적: 현재 panel에 설정된 develop parameter 읽기 전용 참조 반환
@@ -264,6 +290,14 @@ void DevelopPanel::setHistogram(const core::develop::ImageHistogram& histogram)
 void DevelopPanel::setClippingSummary(const core::develop::ClippingSummary& clipping)
 {
     m_histogramWidget->setClippingSummary(clipping);
+}
+
+// 목적: current Final clipping 분석을 기다리는 상태 표시
+// 입력: 없음
+// 출력: 이전 분석값 대신 pending indicator 표시
+void DevelopPanel::setClippingAnalysisPending()
+{
+    m_histogramWidget->setClippingAnalysisPending();
 }
 
 // 목적: 새 preview를 기다리는 동안 이전 histogram 표시를 제거

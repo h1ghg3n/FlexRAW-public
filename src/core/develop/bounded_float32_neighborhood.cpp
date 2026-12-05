@@ -261,6 +261,31 @@ const std::array<float, SrgbChannelValueCount> SrgbToLinearLookup = buildSrgbToL
     return 1.0F - masking * (1.0F - maximumDifference);
 }
 
+// 목적: 이미 조회한 고정 neighbor를 재사용해 sharpening edge weight 계산
+// 입력: center와 left/right/top/bottom neighbor, masking 제어값
+// 출력: coordinate 재조회 없이 계산한 0~1 sharpening edge weight
+[[nodiscard]] float calculateEncodedEdgeWeightFromNeighbors(const LinearRgb& center,
+                                                            const LinearRgb& left,
+                                                            const LinearRgb& right,
+                                                            const LinearRgb& top,
+                                                            const LinearRgb& bottom,
+                                                            float masking)
+{
+    if (masking == 0.0F)
+    {
+        return 1.0F;
+    }
+
+    float maximumDifference = 0.0F;
+    for (const LinearRgb* neighbor : {&left, &right, &top, &bottom})
+    {
+        maximumDifference = std::max(maximumDifference, std::abs(center.red - neighbor->red));
+        maximumDifference = std::max(maximumDifference, std::abs(center.green - neighbor->green));
+        maximumDifference = std::max(maximumDifference, std::abs(center.blue - neighbor->blue));
+    }
+    return 1.0F - masking * (1.0F - maximumDifference);
+}
+
 // 목적: linear Float32 core row를 최종 RGBA8 destination에 투영
 // 입력: source region, image view와 half-open core row 범위
 // 출력: non-overlapping destination core row 갱신
@@ -357,29 +382,41 @@ void writeSharpeningRadiusOne(const Float32Region& source,
     {
         const int top = std::max(row - 1, 0);
         const int bottom = std::min(row + 1, view.height - 1);
-        const std::array<const LinearRgb*, 3> rows{
-            &regionPixel(source, top, 0), &regionPixel(source, row, 0), &regionPixel(source, bottom, 0)};
+        const LinearRgb* topPixels = &regionPixel(source, top, 0);
+        const LinearRgb* centerPixels = &regionPixel(source, row, 0);
+        const LinearRgb* bottomPixels = &regionPixel(source, bottom, 0);
         const unsigned char* originalPixels = sourceRow(view, row);
         unsigned char* destinationPixels = destinationRow(view, row);
         for (int column = 0; column < view.width; ++column)
         {
             const int left = std::max(column - 1, 0);
             const int right = std::min(column + 1, view.width - 1);
-            const std::array<int, 3> columns{left, column, right};
-            const float edgeWeight =
-                calculateEncodedEdgeWeight(source, view.height, row, column, params.sharpeningMasking);
-            const LinearRgb& center = rows[1][column];
+            const LinearRgb& topLeft = topPixels[left];
+            const LinearRgb& topCenter = topPixels[column];
+            const LinearRgb& topRight = topPixels[right];
+            const LinearRgb& centerLeft = centerPixels[left];
+            const LinearRgb& center = centerPixels[column];
+            const LinearRgb& centerRight = centerPixels[right];
+            const LinearRgb& bottomLeft = bottomPixels[left];
+            const LinearRgb& bottomCenter = bottomPixels[column];
+            const LinearRgb& bottomRight = bottomPixels[right];
+            const float edgeWeight = calculateEncodedEdgeWeightFromNeighbors(
+                center, centerLeft, centerRight, topCenter, bottomCenter, params.sharpeningMasking);
             std::array<float, 3> broadSum{};
-            for (const LinearRgb* sampleRow : rows)
-            {
-                for (const int sampleColumn : columns)
-                {
-                    const LinearRgb& sample = sampleRow[sampleColumn];
-                    broadSum[0] += sample.red;
-                    broadSum[1] += sample.green;
-                    broadSum[2] += sample.blue;
-                }
-            }
+            const auto accumulate = [&broadSum](const LinearRgb& sample) {
+                broadSum[0] += sample.red;
+                broadSum[1] += sample.green;
+                broadSum[2] += sample.blue;
+            };
+            accumulate(topLeft);
+            accumulate(topCenter);
+            accumulate(topRight);
+            accumulate(centerLeft);
+            accumulate(center);
+            accumulate(centerRight);
+            accumulate(bottomLeft);
+            accumulate(bottomCenter);
+            accumulate(bottomRight);
 
             const std::array<float, 3> sourceChannels{center.red, center.green, center.blue};
             const unsigned char* originalPixel = originalPixels + column * RgbaChannelCount;

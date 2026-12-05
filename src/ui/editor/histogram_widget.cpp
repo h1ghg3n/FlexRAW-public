@@ -102,9 +102,9 @@ void HistogramWidget::setHistogram(const core::develop::ImageHistogram& histogra
     update();
 }
 
-// 목적: histogram 양쪽 indicator에 shadow/highlight clipping 비율 표시
-// 입력: clipping: shadow/highlight/전체 preview pixel 수
-// 출력: indicator text, tooltip과 활성 색상 갱신
+// 목적: histogram 양쪽 indicator에 shadow/highlight hard·near clipping 상태 표시
+// 입력: clipping: hard·near shadow/highlight와 전체 preview pixel 수
+// 출력: indicator text, tooltip, 접근성 설명과 상태 style 갱신
 void HistogramWidget::setClippingSummary(const core::develop::ClippingSummary& clipping)
 {
     m_clipping = clipping;
@@ -143,7 +143,7 @@ void HistogramWidget::clearClippingSummary()
     updateClippingIndicators();
 }
 
-// 목적: 현재 clipping summary를 고정형 Shadow/Highlight indicator에 투영
+// 목적: 현재 clipping summary를 상태가 드러나는 고정형 Shadow/Highlight indicator에 투영
 // 입력: 없음
 // 출력: text, tooltip, palette와 clippingActive property 갱신
 void HistogramWidget::updateClippingIndicators()
@@ -156,7 +156,8 @@ void HistogramWidget::updateClippingIndicators()
         }
         return tr("%1%").arg(QString::number(percentage, 'f', 1));
     };
-    const auto updateIndicator = [this](QLabel* indicator, bool active, const QColor& activeColor) {
+    const auto updateIndicator = [this](QLabel* indicator, const QString& state, const QColor& activeColor) {
+        const bool active = state == QStringLiteral("near") || state == QStringLiteral("hard");
         QPalette indicatorPalette = palette();
         indicatorPalette.setColor(QPalette::Window, active ? activeColor : palette().color(QPalette::AlternateBase));
         indicatorPalette.setColor(QPalette::WindowText,
@@ -167,6 +168,7 @@ void HistogramWidget::updateClippingIndicators()
                                               .arg(activeColor.name(QColor::HexRgb))
                                         : QString{});
         indicator->setProperty("clippingActive", active);
+        indicator->setProperty("clippingState", state);
     };
 
     if (m_clippingAnalysisPending)
@@ -175,8 +177,10 @@ void HistogramWidget::updateClippingIndicators()
         m_highlightClippingIndicator->setText(tr("H …"));
         m_shadowClippingIndicator->setToolTip(tr("Shadow clipping analysis is updating."));
         m_highlightClippingIndicator->setToolTip(tr("Highlight clipping analysis is updating."));
-        updateIndicator(m_shadowClippingIndicator, false, {});
-        updateIndicator(m_highlightClippingIndicator, false, {});
+        m_shadowClippingIndicator->setAccessibleDescription(m_shadowClippingIndicator->toolTip());
+        m_highlightClippingIndicator->setAccessibleDescription(m_highlightClippingIndicator->toolTip());
+        updateIndicator(m_shadowClippingIndicator, QStringLiteral("pending"), {});
+        updateIndicator(m_highlightClippingIndicator, QStringLiteral("pending"), {});
         return;
     }
 
@@ -186,21 +190,46 @@ void HistogramWidget::updateClippingIndicators()
         m_highlightClippingIndicator->setText(tr("H —"));
         m_shadowClippingIndicator->setToolTip(tr("Shadow clipping analysis is unavailable."));
         m_highlightClippingIndicator->setToolTip(tr("Highlight clipping analysis is unavailable."));
-        updateIndicator(m_shadowClippingIndicator, false, {});
-        updateIndicator(m_highlightClippingIndicator, false, {});
+        m_shadowClippingIndicator->setAccessibleDescription(m_shadowClippingIndicator->toolTip());
+        m_highlightClippingIndicator->setAccessibleDescription(m_highlightClippingIndicator->toolTip());
+        updateIndicator(m_shadowClippingIndicator, QStringLiteral("unavailable"), {});
+        updateIndicator(m_highlightClippingIndicator, QStringLiteral("unavailable"), {});
         return;
     }
 
-    const QString shadowPercentage = percentageText(m_clipping.shadowPixelCount);
-    const QString highlightPercentage = percentageText(m_clipping.highlightPixelCount);
-    m_shadowClippingIndicator->setText(tr("S %1").arg(shadowPercentage));
-    m_highlightClippingIndicator->setText(tr("H %1").arg(highlightPercentage));
-    m_shadowClippingIndicator->setToolTip(
-        tr("Shadow clipping: %1 pixels (%2).").arg(m_clipping.shadowPixelCount).arg(shadowPercentage));
-    m_highlightClippingIndicator->setToolTip(
-        tr("Highlight clipping: %1 pixels (%2).").arg(m_clipping.highlightPixelCount).arg(highlightPercentage));
-    updateIndicator(m_shadowClippingIndicator, m_clipping.shadowPixelCount > 0, QColor(56, 116, 214));
-    updateIndicator(m_highlightClippingIndicator, m_clipping.highlightPixelCount > 0, QColor(225, 73, 67));
+    const auto updateMeasuredIndicator = [this, &percentageText, &updateIndicator](QLabel* indicator,
+                                                                                   const QString& prefix,
+                                                                                   const QString& side,
+                                                                                   quint64 hardCount,
+                                                                                   quint64 nearCount,
+                                                                                   const QColor& hardColor) {
+        const QString state = hardCount > 0   ? QStringLiteral("hard")
+                              : nearCount > 0 ? QStringLiteral("near")
+                                              : QStringLiteral("none");
+        const quint64 displayedCount = hardCount > 0 ? hardCount : nearCount;
+        const QString marker = hardCount > 0 ? QStringLiteral("! ") : nearCount > 0 ? QStringLiteral("△ ") : QString{};
+        indicator->setText(tr("%1 %2%3").arg(prefix, marker, percentageText(displayedCount)));
+        indicator->setToolTip(tr("%1 output: %2 hard-clipped pixels (%3); %4 near-clipped pixels (%5).")
+                                  .arg(side)
+                                  .arg(hardCount)
+                                  .arg(percentageText(hardCount))
+                                  .arg(nearCount)
+                                  .arg(percentageText(nearCount)));
+        indicator->setAccessibleDescription(indicator->toolTip());
+        updateIndicator(indicator, state, hardCount > 0 ? hardColor : QColor(181, 126, 0));
+    };
+    updateMeasuredIndicator(m_shadowClippingIndicator,
+                            QStringLiteral("S"),
+                            tr("Shadow"),
+                            m_clipping.shadowPixelCount,
+                            m_clipping.nearShadowPixelCount,
+                            QColor(56, 116, 214));
+    updateMeasuredIndicator(m_highlightClippingIndicator,
+                            QStringLiteral("H"),
+                            tr("Highlight"),
+                            m_clipping.highlightPixelCount,
+                            m_clipping.nearHighlightPixelCount,
+                            QColor(225, 73, 67));
 }
 
 // 목적: 현재 histogram channel을 widget 영역에 선 그래프로 렌더링

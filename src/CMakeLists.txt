@@ -4,6 +4,10 @@ endif()
 
 add_subdirectory(core)
 
+if(TARGET flexraw_core_render_processing)
+    add_subdirectory(engine)
+endif()
+
 if(FLEXRAW_BUILD_CLI)
     add_subdirectory(cli)
 endif()

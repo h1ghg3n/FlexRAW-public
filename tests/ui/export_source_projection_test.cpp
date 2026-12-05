@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include "editor_client_projection.h"
 #include "export_source_projection.h"
 
 namespace flexraw::ui::mainwindow
@@ -109,6 +110,88 @@ TEST(ExportSourceProjectionTest, UnavailableCurrentDoesNotBlockIndependentRegist
     EXPECT_EQ(QStringLiteral("C:/photos/available.jpg"), projected->source.path);
     EXPECT_EQ(catalogPath, projected->catalogPath);
     EXPECT_FALSE(projected->developParams.has_value());
+}
+
+TEST(ExportSourceProjectionTest, PendingCurrentRecipeOwnsCommittedDocumentForCatalogAndFolder)
+{
+    const QString catalogPath = QStringLiteral("C:/catalog/library.flexraw-catalog");
+    const auto state = makeEditorState(QStringLiteral("C:/photos/current.jpg"), core::types::PhotoId{7}, 1.25F);
+    auto snapshot = core::orchestration::toClientEditorSnapshot(state, false);
+    snapshot.persistenceState = core::client::EditorPersistenceState::Pending;
+    snapshot.dirty = true;
+    core::types::LocalMaskSourceBasis basis;
+    basis.sha256.emplace();
+    basis.width = 32;
+    basis.height = 24;
+    snapshot.sourceFixedLocalMasks.sourceBasis = basis;
+    core::types::LocalExposureMask mask;
+    mask.id.bytes.back() = 1;
+    mask.exposureEv = 0.75F;
+    snapshot.sourceFixedLocalMasks.masks.push_back(mask);
+    snapshot.localMaskDraft = core::client::LocalMaskDraftSnapshot{};
+    snapshot.localMaskDraft->projectedMask.exposureEv = -2.0F;
+    const core::client::ExportRecipeSnapshot recipe{snapshot.params, snapshot.sourceFixedLocalMasks};
+    const auto photo = makeCatalogRaster(state.source.path, state.photo.photoId);
+    const core::catalog::CatalogEntry entry{state.source, core::types::FileScanStatus::Ready};
+
+    const auto catalogSource = makeCatalogExportSource(photo, state, catalogPath, recipe);
+    const auto folderSource = makeFolderExportSource(entry, state, catalogPath, recipe);
+    snapshot.params.exposureEv = -1.0F;
+    snapshot.sourceFixedLocalMasks.masks.clear();
+
+    for (const auto& source : {catalogSource, folderSource})
+    {
+        ASSERT_TRUE(source.has_value());
+        EXPECT_EQ(catalogPath, source->catalogPath);
+        EXPECT_FALSE(source->developParams.has_value());
+        ASSERT_TRUE(source->recipeOverride.has_value());
+        EXPECT_EQ(recipe, *source->recipeOverride);
+        ASSERT_EQ(1U, source->recipeOverride->sourceFixedLocalMasks.masks.size());
+        EXPECT_FLOAT_EQ(0.75F, source->recipeOverride->sourceFixedLocalMasks.masks.front().exposureEv);
+        EXPECT_FALSE(source->useDefaultDevelopParamsWhenCatalogPhotoMissing);
+    }
+}
+
+TEST(ExportSourceProjectionTest, EmptyCurrentRecipeRemainsAnExplicitClear)
+{
+    const auto state = makeEditorState(QStringLiteral("C:/photos/current.jpg"), core::types::PhotoId{7}, 1.25F);
+    const core::client::ExportRecipeSnapshot recipe{core::orchestration::toClientDevelopParams(state.params), {}};
+    const auto photo = makeCatalogRaster(state.source.path, state.photo.photoId);
+    const core::catalog::CatalogEntry entry{state.source, core::types::FileScanStatus::Ready};
+    const QString catalogPath = QStringLiteral("C:/catalog/library.flexraw-catalog");
+
+    for (const auto& source : {makeCatalogExportSource(photo, state, catalogPath, recipe),
+                               makeFolderExportSource(entry, state, catalogPath, recipe)})
+    {
+        ASSERT_TRUE(source.has_value());
+        EXPECT_FALSE(source->developParams.has_value());
+        ASSERT_TRUE(source->recipeOverride.has_value());
+        EXPECT_TRUE(source->recipeOverride->sourceFixedLocalMasks.masks.empty());
+        EXPECT_FLOAT_EQ(1.25F, source->recipeOverride->params.exposureEv);
+    }
+}
+
+TEST(ExportSourceProjectionTest, NonCurrentSelectionsDoNotInheritCurrentRecipe)
+{
+    const auto state = makeEditorState(QStringLiteral("C:/photos/current.jpg"), core::types::PhotoId{7}, 1.25F);
+    const core::client::ExportRecipeSnapshot recipe{core::orchestration::toClientDevelopParams(state.params), {}};
+    const auto photo = makeCatalogRaster(state.source.path, core::types::PhotoId{11});
+    auto otherFile = state.source;
+    otherFile.path = QStringLiteral("C:/photos/other.jpg");
+    const core::catalog::CatalogEntry entry{otherFile, core::types::FileScanStatus::Ready};
+    const QString catalogPath = QStringLiteral("C:/catalog/library.flexraw-catalog");
+    const auto catalogSource = makeCatalogExportSource(photo, state, catalogPath, recipe);
+    const auto folderSource = makeFolderExportSource(entry, state, catalogPath, recipe);
+
+    for (const auto& source : {catalogSource, folderSource})
+    {
+        ASSERT_TRUE(source.has_value());
+        EXPECT_EQ(catalogPath, source->catalogPath);
+        EXPECT_FALSE(source->developParams.has_value());
+        EXPECT_FALSE(source->recipeOverride.has_value());
+    }
+    EXPECT_FALSE(catalogSource->useDefaultDevelopParamsWhenCatalogPhotoMissing);
+    EXPECT_TRUE(folderSource->useDefaultDevelopParamsWhenCatalogPhotoMissing);
 }
 
 }  // namespace

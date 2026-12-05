@@ -9,6 +9,7 @@
 #include <QVector>
 
 #include "develop_params.h"
+#include "develop_recipe.h"
 #include "error.h"
 #include "export_options.h"
 #include "file_types.h"
@@ -72,6 +73,7 @@ struct ExportFileRequest
     std::optional<types::DevelopParams> developParams;
     export_::RasterExportOptions options;
     bool useDefaultDevelopParamsWhenCatalogPhotoMissing{false};
+    std::optional<types::DevelopRecipe> recipeOverride;
 };
 
 struct ExportBatchRequest

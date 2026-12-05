@@ -66,9 +66,11 @@ constexpr auto ManagedCatalogFileName = "Flexraw.flexraw-catalog";
 }  // namespace
 
 // 목적: application QSettings와 OS Managed Catalog 위치를 frontend-neutral startup settings 계약에 연결
-// 입력: settings: adapter보다 오래 유지되는 application settings
+// 입력: settings: outliving settings, managedCatalogPath: owned profile 경로 또는 OS 기본값을 쓸 빈 값
 // 출력: 기존 Catalog runtime state와 분리된 application-scoped settings adapter
-QtCatalogStartupSettingsAdapter::QtCatalogStartupSettingsAdapter(QSettings& settings) : m_settings(settings) {}
+QtCatalogStartupSettingsAdapter::QtCatalogStartupSettingsAdapter(QSettings& settings, QString managedCatalogPath)
+    : m_settings(settings), m_managedCatalogPath(std::move(managedCatalogPath))
+{}
 
 // 목적: 저장된 startup 정책을 검증하고 현재 OS Managed Catalog 위치와 함께 조회
 // 입력: 없음
@@ -84,7 +86,8 @@ core::client::CatalogStartupSettingsResult QtCatalogStartupSettingsAdapter::cata
             makeError(core::client::ClientErrorCode::DatabaseError, "Unable to load Catalog startup settings."));
     }
 
-    const QString managedCatalogPath = defaultManagedCatalogPath();
+    const QString managedCatalogPath =
+        m_managedCatalogPath.isEmpty() ? defaultManagedCatalogPath() : m_managedCatalogPath;
     if (managedCatalogPath.isEmpty())
     {
         return core::client::CatalogStartupSettingsResult::failure(

@@ -139,6 +139,14 @@ std::optional<DevelopParamsValidationIssue> findDevelopParamsValidationIssue(
             return DevelopParamsValidationIssue::HslOutOfRange;
         }
     }
+    if (!types::isValidRightAngleRotation(params.rightAngleRotation))
+    {
+        return DevelopParamsValidationIssue::RightAngleRotationInvalid;
+    }
+    if (!types::isValidNormalizedCrop(params.crop))
+    {
+        return DevelopParamsValidationIssue::CropOutOfRange;
+    }
     return std::nullopt;
 }
 

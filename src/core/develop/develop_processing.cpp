@@ -9,12 +9,14 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "bounded_float32_neighborhood.h"
 #include "develop_params_validation.h"
 #include "develop_processing_detail.h"
 #include "hsl_processing.h"
+#include "local_exposure_field_detail.h"
 
 namespace flexraw::core::develop
 {
@@ -425,12 +427,41 @@ void copyRgba8Pixels(image::ConstRgba8ImageView source, image::MutableRgba8Image
     }
 }
 
+// 목적: finite RGB에 공통 double gain을 적용하고 Float32 표현 가능성 검사
+// 입력: point-local linear RGB와 검증된 gain
+// 출력: 표현 가능한 RGB만 갱신했으면 true
+bool applyLinearExposureGain(LinearRgb& pixel, double gain)
+{
+    if (!std::isfinite(pixel.red) || !std::isfinite(pixel.green) || !std::isfinite(pixel.blue))
+    {
+        return false;
+    }
+    if (gain == 1.0)
+    {
+        return true;
+    }
+    const std::array<double, 3> adjusted{static_cast<double>(pixel.red) * gain,
+                                         static_cast<double>(pixel.green) * gain,
+                                         static_cast<double>(pixel.blue) * gain};
+    for (const auto value : adjusted)
+    {
+        if (!std::isfinite(value) || std::abs(value) > std::numeric_limits<float>::max())
+        {
+            return false;
+        }
+    }
+    pixel = {static_cast<float>(adjusted[0]), static_cast<float>(adjusted[1]), static_cast<float>(adjusted[2])};
+    return true;
+}
+
 // 목적: pixel-local light/color stage를 source에서 destination으로 적용
 // 입력: geometry가 같은 non-overlapping source/destination과 검증된 parameter
-// 출력: destination RGB 갱신과 source alpha 보존
-void applyPointLocalDevelop(image::ConstRgba8ImageView source,
-                            image::MutableRgba8ImageView destination,
-                            const types::DevelopParams& params)
+// 출력: destination RGB/alpha 갱신 또는 local exposure 수치 오류
+template<bool HasLocalExposure>
+DevelopProcessingResult applyPointLocalDevelop(image::ConstRgba8ImageView source,
+                                               image::MutableRgba8ImageView destination,
+                                               const types::DevelopParams& params,
+                                               [[maybe_unused]] const detail::PreparedLocalExposureField* localExposure)
 {
     const bool hslActive = params.hsl != types::HslParams{};
     const float exposureScale = std::exp2(params.exposureEv);
@@ -467,6 +498,14 @@ void applyPointLocalDevelop(image::ConstRgba8ImageView source,
             applySaturationToLinearPixel(linearPixel, params.saturation);
             applyVibranceToLinearPixel(linearPixel, params.vibrance);
             applyDehazeToLinearPixel(linearPixel, params.dehaze);
+            if constexpr (HasLocalExposure)
+            {
+                const auto gain = detail::calculateLocalExposureGain(*localExposure, column, row);
+                if (gain.hasError() || !applyLinearExposureGain(linearPixel, gain.value()))
+                {
+                    return DevelopProcessingResult::failure({DevelopProcessingErrorCode::NonFiniteLocalExposure});
+                }
+            }
             destinationPixel[0] = linearToSrgbChannelValue(linearPixel.red);
             destinationPixel[1] = linearToSrgbChannelValue(linearPixel.green);
             destinationPixel[2] = linearToSrgbChannelValue(linearPixel.blue);
@@ -477,6 +516,19 @@ void applyPointLocalDevelop(image::ConstRgba8ImageView source,
             }
         }
     }
+    return DevelopProcessingResult::success({});
+}
+
+// 목적: 이미지당 한 번 masked/unmasked point-local 분기 선택
+// 입력: validated view/params와 optional effective field
+// 출력: point-local stage 결과
+DevelopProcessingResult applyPointLocalStage(image::ConstRgba8ImageView source,
+                                             image::MutableRgba8ImageView destination,
+                                             const types::DevelopParams& params,
+                                             const detail::PreparedLocalExposureField* field)
+{
+    return field != nullptr ? applyPointLocalDevelop<true>(source, destination, params, field)
+                            : applyPointLocalDevelop<false>(source, destination, params, nullptr);
 }
 
 // 목적: neutral processing 오류 Result 생성
@@ -518,10 +570,18 @@ bool hasNeighborhoodAdjustments(const types::DevelopParams& params) noexcept
 
 }  // namespace detail
 
-DevelopProcessingResult applyDevelop(image::ConstRgba8ImageView source,
-                                     image::MutableRgba8ImageView destination,
-                                     const types::DevelopParams& params,
-                                     int grantedCpuPermits)
+namespace
+{
+
+// 목적: global/masked entry가 공유하는 단일 validation·point·neighborhood 조립
+// 입력: caller-owned view, global params, grant와 optional local field
+// 출력: 기존 global 의미를 유지한 처리 결과
+DevelopProcessingResult applyDevelopImpl(image::ConstRgba8ImageView source,
+                                         image::MutableRgba8ImageView destination,
+                                         const types::DevelopParams& params,
+                                         int grantedCpuPermits,
+                                         const LocalExposureFieldView* field,
+                                         const LocalExposureGridFieldView* gridField = nullptr)
 {
     if (source.width() != destination.width() || source.height() != destination.height())
     {
@@ -540,7 +600,23 @@ DevelopProcessingResult applyDevelop(image::ConstRgba8ImageView source,
         return makeProcessingFailure(DevelopProcessingErrorCode::InvalidExecutionGrant);
     }
 
-    if (!detail::hasDevelopAdjustments(params))
+    std::optional<detail::PreparedLocalExposureField> prepared;
+    if (field != nullptr || gridField != nullptr)
+    {
+        auto result = field != nullptr
+                          ? detail::prepareLocalExposureField(*field, source.width(), source.height())
+                          : detail::prepareLocalExposureGridField(*gridField, source.width(), source.height());
+        if (result.hasError())
+        {
+            return makeProcessingFailure(result.error().code == LocalMaskProcessingErrorCode::InvalidSourceGeometry
+                                             ? DevelopProcessingErrorCode::InvalidLocalExposureRegion
+                                             : DevelopProcessingErrorCode::InvalidLocalExposureField);
+        }
+        prepared.emplace(std::move(result.value()));
+    }
+    const auto* effectiveField = prepared.has_value() && !prepared->adjustments.empty() ? &*prepared : nullptr;
+
+    if (!detail::hasDevelopAdjustments(params) && effectiveField == nullptr)
     {
         copyRgba8Pixels(source, destination);
         return DevelopProcessingResult::success({});
@@ -548,8 +624,7 @@ DevelopProcessingResult applyDevelop(image::ConstRgba8ImageView source,
 
     if (!detail::hasNeighborhoodAdjustments(params))
     {
-        applyPointLocalDevelop(source, destination, params);
-        return DevelopProcessingResult::success({});
+        return applyPointLocalStage(source, destination, params, effectiveField);
     }
 
     if (source.width() > static_cast<std::uint32_t>(std::numeric_limits<int>::max()) ||
@@ -571,7 +646,11 @@ DevelopProcessingResult applyDevelop(image::ConstRgba8ImageView source,
         return makeProcessingFailure(DevelopProcessingErrorCode::UnsupportedGeometry);
     }
 
-    applyPointLocalDevelop(source, *pointDestination, params);
+    const auto pointResult = applyPointLocalStage(source, *pointDestination, params, effectiveField);
+    if (pointResult.hasError())
+    {
+        return pointResult;
+    }
     applyBoundedFloat32Neighborhood(
         {
             .sourcePixels = neighborhoodSource->bytes().data(),
@@ -594,6 +673,43 @@ DevelopProcessingResult applyDevelop(image::ConstRgba8ImageView source,
     return DevelopProcessingResult::success({});
 }
 
+}  // namespace
+
+// 목적: 기존 global-only entry를 공통 stage authority에 전달
+// 입력: caller-owned view, global parameter와 CPU grant
+// 출력: 기존 global 처리 결과
+DevelopProcessingResult applyDevelop(image::ConstRgba8ImageView source,
+                                     image::MutableRgba8ImageView destination,
+                                     const types::DevelopParams& params,
+                                     int grantedCpuPermits)
+{
+    return applyDevelopImpl(source, destination, params, grantedCpuPermits, nullptr);
+}
+
+// 목적: canonical local exposure를 포함한 Develop entry를 공통 stage authority에 전달
+// 입력: caller-owned view, global parameter, borrowed field와 CPU grant
+// 출력: masked 처리 결과 또는 typed 오류
+DevelopProcessingResult applyDevelop(image::ConstRgba8ImageView source,
+                                     image::MutableRgba8ImageView destination,
+                                     const types::DevelopParams& params,
+                                     const LocalExposureFieldView& localExposure,
+                                     int grantedCpuPermits)
+{
+    return applyDevelopImpl(source, destination, params, grantedCpuPermits, &localExposure);
+}
+
+// 목적: scaled/halo local exposure를 기존 stage authority에 전달
+// 입력: caller-owned view, global parameter, borrowed grid field와 CPU grant
+// 출력: masked 처리 결과 또는 기존 typed 오류
+DevelopProcessingResult applyDevelop(image::ConstRgba8ImageView source,
+                                     image::MutableRgba8ImageView destination,
+                                     const types::DevelopParams& params,
+                                     const LocalExposureGridFieldView& localExposure,
+                                     int grantedCpuPermits)
+{
+    return applyDevelopImpl(source, destination, params, grantedCpuPermits, nullptr, &localExposure);
+}
+
 int maximumUsefulDevelopCpuPermits(int imageHeight, const types::DevelopParams& params)
 {
     if (imageHeight <= 0)
@@ -602,6 +718,26 @@ int maximumUsefulDevelopCpuPermits(int imageHeight, const types::DevelopParams& 
     }
 
     return detail::hasNeighborhoodAdjustments(params) ? boundedFloat32NeighborhoodTaskCount(imageHeight) : 1;
+}
+
+std::uint32_t requiredDevelopInputHalo(const types::DevelopParams& params) noexcept
+{
+    constexpr int MaximumNeighborhoodSharpeningRadius = 3;
+    std::uint32_t halo = 0;
+    if (params.luminanceNoiseReduction != 0.0F || params.colorNoiseReduction != 0.0F)
+    {
+        ++halo;
+    }
+    if (params.clarity != 0.0F)
+    {
+        ++halo;
+    }
+    if (params.sharpeningAmount != 0.0F && std::isfinite(params.sharpeningRadius))
+    {
+        halo += static_cast<std::uint32_t>(
+            std::clamp(static_cast<int>(std::lround(params.sharpeningRadius)), 1, MaximumNeighborhoodSharpeningRadius));
+    }
+    return halo;
 }
 
 }  // namespace flexraw::core::develop

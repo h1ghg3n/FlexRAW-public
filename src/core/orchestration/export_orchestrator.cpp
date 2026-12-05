@@ -49,12 +49,10 @@ constexpr int ResourceRecheckMilliseconds = 1000;
             QStringLiteral("Export source kind is unsupported."),
         };
     }
-    if (request.source.kind == types::SupportedFileKind::RasterImage && !request.catalogPath.isEmpty())
+    if (request.developParams && request.recipeOverride)
     {
-        return types::CoreError{
-            types::ErrorCode::InvalidArgument,
-            QStringLiteral("A catalog can only supply develop state for RAW export."),
-        };
+        return types::CoreError{types::ErrorCode::InvalidArgument,
+                                QStringLiteral("Export overrides are mutually exclusive.")};
     }
 
     const export_::RasterExportResult optionsValidation = export_::validateRasterExportOptions(request.options);
@@ -1175,6 +1173,22 @@ void ExportOrchestrator::incrementMetric(const types::RequestId requestId,
 ExportSchedulingMetrics ExportOrchestrator::schedulingMetrics() const
 {
     return m_lifetimeMetrics;
+}
+
+// 목적: 저장 설정의 실제 consumer binding을 확인할 고정 상한 공개
+// 입력: 없음
+// 출력: CPU/RAM admission과 요청별 제한을 적용하기 전의 Local 상한
+int ExportOrchestrator::configuredLocalSlotLimit() const noexcept
+{
+    return m_configuration.localSlotLimit;
+}
+
+// 목적: Local 계산 consumer가 실제 연결한 공유 CPU budget identity 공개
+// 입력: 없음
+// 출력: pipeline이 빌리는 pool 또는 미연결 nullptr
+const ComputePermitPool* ExportOrchestrator::localComputePermitPool() const noexcept
+{
+    return m_pipeline->computePermitPool();
 }
 
 }  // namespace flexraw::core::orchestration

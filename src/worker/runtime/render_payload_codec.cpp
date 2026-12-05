@@ -21,6 +21,8 @@ namespace
 
 static_assert(sizeof(float) == sizeof(std::uint32_t) && std::numeric_limits<float>::is_iec559,
               "Worker protocol v1 requires 32-bit IEEE-754 float values.");
+static_assert(sizeof(double) == sizeof(std::uint64_t) && std::numeric_limits<double>::is_iec559,
+              "Worker protocol v1 crop extension requires 64-bit IEEE-754 double values.");
 static_assert(std::bit_cast<std::uint32_t>(std::int32_t{-1}) == std::numeric_limits<std::uint32_t>::max(),
               "Worker protocol v1 requires two's-complement signed integers.");
 
@@ -123,6 +125,14 @@ public:
     void writeFloat(const float value)
     {
         writeUnsigned32(std::bit_cast<std::uint32_t>(value));
+    }
+
+    // 목적: IEEE-754 double bit pattern을 big-endian 64-bit 값으로 기록
+    // 입력: value: 기록할 double-precision 값
+    // 출력: 없음
+    void writeDouble(const double value)
+    {
+        writeUnsigned64(std::bit_cast<std::uint64_t>(value));
     }
 
     // 목적: 길이 prefix가 있는 UTF-8 string을 bounded payload에 기록
@@ -239,6 +249,20 @@ public:
         return true;
     }
 
+    // 목적: cursor의 64-bit IEEE-754 bit pattern을 double로 복원
+    // 입력: value: 성공 시 읽은 double-precision 값 출력
+    // 출력: 남은 byte가 충분한지 여부
+    [[nodiscard]] bool readDouble(double& value)
+    {
+        std::uint64_t bits = 0;
+        if (!readUnsigned64(bits))
+        {
+            return false;
+        }
+        value = std::bit_cast<double>(bits);
+        return true;
+    }
+
     // 목적: 길이 prefix가 있는 strict UTF-8 string 읽기
     // 입력: maximumBytes: 허용 byte 수, value/error: 성공 또는 실패 정보 출력
     // 출력: 길이, 남은 byte와 UTF-8 검증 성공 여부
@@ -328,7 +352,7 @@ void writePayloadVersion(PayloadWriter& writer, std::uint16_t minorVersion = Ren
     writer.writeUnsigned16(minorVersion);
 }
 
-// 목적: payload schema version을 읽고 기본 또는 request HSL 확장 지원 여부 확인
+// 목적: payload schema version을 읽고 기본 또는 request recipe 확장 지원 여부 확인
 // 입력: reader: input cursor, error: 실패 정보, requestMinorVersion: request 전용 minor 출력
 // 출력: version header가 완전하고 지원되면 true
 [[nodiscard]] bool readPayloadVersion(PayloadReader& reader,
@@ -349,7 +373,9 @@ void writePayloadVersion(PayloadWriter& writer, std::uint16_t minorVersion = Ren
     }
     if (majorVersion != RenderPayloadMajorVersion ||
         (minorVersion != RenderPayloadMinorVersion &&
-         !(requestMinorVersion != nullptr && minorVersion == HslRenderRequestMinorVersion)))
+         !(requestMinorVersion != nullptr &&
+           (minorVersion == HslRenderRequestMinorVersion || minorVersion == CropRenderRequestMinorVersion ||
+            minorVersion == RightAngleRotationRenderRequestMinorVersion))))
     {
         error = makePayloadError(PayloadErrorCode::UnsupportedVersion,
                                  QStringLiteral("Render payload version is not supported."));
@@ -471,6 +497,99 @@ void writeHslParams(PayloadWriter& writer, const core::types::HslParams& params)
                                      QStringLiteral("HSL parameter payload is truncated."));
             return false;
         }
+    }
+    return true;
+}
+
+// 목적: crop request 확장의 canonical edge를 double 정밀도로 기록
+// 입력: writer: payload cursor, crop: validated normalized crop
+// 출력: left/top/right/bottom 순서로 32 byte 추가
+void writeCrop(PayloadWriter& writer, const core::types::NormalizedCrop& crop)
+{
+    writer.writeDouble(crop.left);
+    writer.writeDouble(crop.top);
+    writer.writeDouble(crop.right);
+    writer.writeDouble(crop.bottom);
+}
+
+// 목적: crop request 확장의 canonical edge를 double 정밀도로 복원
+// 입력: reader: payload cursor, crop/error: 복원값 또는 오류 출력
+// 출력: 네 edge를 모두 읽었으면 true; 범위 검증은 request validation이 수행
+[[nodiscard]] bool readCrop(PayloadReader& reader, core::types::NormalizedCrop& crop, PayloadError& error)
+{
+    if (!reader.readDouble(crop.left) || !reader.readDouble(crop.top) || !reader.readDouble(crop.right) ||
+        !reader.readDouble(crop.bottom))
+    {
+        error = makePayloadError(PayloadErrorCode::MalformedPayload,
+                                 QStringLiteral("Crop parameter payload is truncated."));
+        return false;
+    }
+    return true;
+}
+
+// 목적: right-angle rotation을 stable wire enum 값으로 변환
+// 입력: rotation: domain rotation 값
+// 출력: 알려진 rotation의 wire representation 또는 unknown
+[[nodiscard]] std::optional<std::uint8_t> encodeRightAngleRotation(const core::types::RightAngleRotation rotation)
+{
+    if (!core::types::isValidRightAngleRotation(rotation))
+    {
+        return std::nullopt;
+    }
+    return static_cast<std::uint8_t>(rotation);
+}
+
+// 목적: wire enum 값을 right-angle rotation으로 복원
+// 입력: wireValue: payload 값, rotation: 성공 시 domain 값 출력
+// 출력: 알려진 rotation 값인지 여부
+[[nodiscard]] bool decodeRightAngleRotation(const std::uint8_t wireValue, core::types::RightAngleRotation& rotation)
+{
+    const auto decoded = static_cast<core::types::RightAngleRotation>(wireValue);
+    if (!core::types::isValidRightAngleRotation(decoded))
+    {
+        return false;
+    }
+    rotation = decoded;
+    return true;
+}
+
+// 목적: request 확장의 right-angle rotation 기록
+// 입력: writer/rotation/error: payload cursor, domain 값과 실패 출력
+// 출력: 알려진 rotation을 기록했으면 true
+[[nodiscard]] bool writeRightAngleRotation(PayloadWriter& writer,
+                                           const core::types::RightAngleRotation rotation,
+                                           PayloadError& error)
+{
+    const std::optional<std::uint8_t> encoded = encodeRightAngleRotation(rotation);
+    if (!encoded.has_value())
+    {
+        error = makePayloadError(PayloadErrorCode::InvalidEnumValue,
+                                 QStringLiteral("Right-angle rotation is not supported by the payload schema."));
+        return false;
+    }
+    writer.writeUnsigned8(*encoded);
+    return true;
+}
+
+// 목적: request 확장의 right-angle rotation 복원
+// 입력: reader/rotation/error: payload cursor, domain 출력과 실패 출력
+// 출력: 완전하고 알려진 rotation이면 true
+[[nodiscard]] bool readRightAngleRotation(PayloadReader& reader,
+                                          core::types::RightAngleRotation& rotation,
+                                          PayloadError& error)
+{
+    std::uint8_t encoded = 0;
+    if (!reader.readUnsigned8(encoded))
+    {
+        error = makePayloadError(PayloadErrorCode::MalformedPayload,
+                                 QStringLiteral("Right-angle rotation payload is truncated."));
+        return false;
+    }
+    if (!decodeRightAngleRotation(encoded, rotation))
+    {
+        error = makePayloadError(PayloadErrorCode::InvalidEnumValue,
+                                 QStringLiteral("Right-angle rotation value is invalid."));
+        return false;
     }
     return true;
 }
@@ -818,7 +937,14 @@ EncodePayloadResult encodeRenderRequestPayload(const RenderRequestPayload& paylo
     PayloadWriter writer;
     PayloadError error;
     const bool hasHsl = payload.developParams.hsl != core::types::HslParams{};
-    writePayloadVersion(writer, hasHsl ? HslRenderRequestMinorVersion : RenderPayloadMinorVersion);
+    const bool hasCrop = !core::types::isFullNormalizedCrop(payload.developParams.crop);
+    const bool hasRightAngleRotation =
+        payload.developParams.rightAngleRotation != core::types::RightAngleRotation::None;
+    const std::uint16_t requestMinorVersion =
+        hasRightAngleRotation ? RightAngleRotationRenderRequestMinorVersion
+                              : (hasCrop ? CropRenderRequestMinorVersion
+                                         : (hasHsl ? HslRenderRequestMinorVersion : RenderPayloadMinorVersion));
+    writePayloadVersion(writer, requestMinorVersion);
     if (!writer.writeString(payload.sourceRelativePath, MaximumWirePathBytes, error) ||
         !writer.writeString(payload.outputRelativePath, MaximumWirePathBytes, error) ||
         !writeDevelopParams(writer, developValidation.value(), error) ||
@@ -826,9 +952,20 @@ EncodePayloadResult encodeRenderRequestPayload(const RenderRequestPayload& paylo
     {
         return EncodePayloadResult::failure(std::move(error));
     }
-    if (hasHsl)
+    if (requestMinorVersion == HslRenderRequestMinorVersion || requestMinorVersion == CropRenderRequestMinorVersion ||
+        requestMinorVersion == RightAngleRotationRenderRequestMinorVersion)
     {
         writeHslParams(writer, payload.developParams.hsl);
+    }
+    if (requestMinorVersion == CropRenderRequestMinorVersion ||
+        requestMinorVersion == RightAngleRotationRenderRequestMinorVersion)
+    {
+        writeCrop(writer, payload.developParams.crop);
+    }
+    if (requestMinorVersion == RightAngleRotationRenderRequestMinorVersion &&
+        !writeRightAngleRotation(writer, payload.developParams.rightAngleRotation, error))
+    {
+        return EncodePayloadResult::failure(std::move(error));
     }
     return finishEncoding(writer.takeBytes());
 }
@@ -851,8 +988,14 @@ DecodeRenderRequestResult decodeRenderRequestPayload(const QByteArrayView bytes)
         !reader.readString(MaximumWirePathBytes, payload.outputRelativePath, error) ||
         !readDevelopParams(reader, payload.developParams, error) ||
         !readOutputOptions(reader, payload.outputOptions, error) ||
-        (requestMinorVersion == HslRenderRequestMinorVersion &&
+        ((requestMinorVersion == HslRenderRequestMinorVersion || requestMinorVersion == CropRenderRequestMinorVersion ||
+          requestMinorVersion == RightAngleRotationRenderRequestMinorVersion) &&
          !readHslParams(reader, payload.developParams.hsl, error)) ||
+        ((requestMinorVersion == CropRenderRequestMinorVersion ||
+          requestMinorVersion == RightAngleRotationRenderRequestMinorVersion) &&
+         !readCrop(reader, payload.developParams.crop, error)) ||
+        (requestMinorVersion == RightAngleRotationRenderRequestMinorVersion &&
+         !readRightAngleRotation(reader, payload.developParams.rightAngleRotation, error)) ||
         !validateFinished(reader, error))
     {
         return DecodeRenderRequestResult::failure(std::move(error));

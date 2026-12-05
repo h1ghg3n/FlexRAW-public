@@ -1,5 +1,6 @@
 #include "develop_qt_adapter.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <new>
@@ -27,13 +28,14 @@ namespace
     };
 }
 
-}  // namespace
-
 // 목적: Qt QImage storage를 neutral RGBA8 Develop contract에 맞춰 처리
 // 입력: sourceImage/params — Qt image와 보정값, grantedCpuPermits — caller가 허가한 CPU 상한
 // 출력: 현상된 sRGB QImage 또는 기존 CoreError 의미
 // 에러 처리: null image, 유효하지 않은 parameter 또는 permit 수는 Result, 메모리 부족은 예외
-DevelopImageResult apply(const QImage& sourceImage, const types::DevelopParams& params, int grantedCpuPermits)
+DevelopImageResult applyImpl(const QImage& sourceImage,
+                             const types::DevelopParams& params,
+                             int grantedCpuPermits,
+                             const LocalExposureGridFieldView* localExposure)
 {
     if (sourceImage.isNull())
     {
@@ -52,7 +54,7 @@ DevelopImageResult apply(const QImage& sourceImage, const types::DevelopParams& 
             makeInvalidArgumentError(QStringLiteral("Develop CPU permit count must be positive.")));
     }
 
-    if (!detail::hasDevelopAdjustments(params))
+    if (localExposure == nullptr && !detail::hasDevelopAdjustments(params))
     {
         return DevelopImageResult::success(sourceImage);
     }
@@ -89,7 +91,9 @@ DevelopImageResult apply(const QImage& sourceImage, const types::DevelopParams& 
     }
 
     const DevelopProcessingResult processed =
-        develop::applyDevelop(*sourceView, *destinationView, params, grantedCpuPermits);
+        localExposure != nullptr
+            ? develop::applyDevelop(*sourceView, *destinationView, params, *localExposure, grantedCpuPermits)
+            : develop::applyDevelop(*sourceView, *destinationView, params, grantedCpuPermits);
     if (processed.hasError())
     {
         switch (processed.error().code)
@@ -109,12 +113,45 @@ DevelopImageResult apply(const QImage& sourceImage, const types::DevelopParams& 
         case DevelopProcessingErrorCode::UnsupportedGeometry:
             return DevelopImageResult::failure(
                 makeInvalidArgumentError(QStringLiteral("Develop image geometry is unsupported.")));
+        case DevelopProcessingErrorCode::InvalidLocalExposureField:
+        case DevelopProcessingErrorCode::InvalidLocalExposureRegion:
+        case DevelopProcessingErrorCode::NonFiniteLocalExposure:
+            return DevelopImageResult::failure(
+                makeInvalidArgumentError(QStringLiteral("Develop local exposure is invalid or unrepresentable.")));
         }
         return DevelopImageResult::failure(
             makeInvalidArgumentError(QStringLiteral("Develop processing failed with an unknown error.")));
     }
 
+    if (localExposure != nullptr && !detail::hasDevelopAdjustments(params) &&
+        std::all_of(localExposure->adjustments.begin(), localExposure->adjustments.end(), [](const auto& item) {
+            return item.exposureEv == 0.0F;
+        }))
+    {
+        return DevelopImageResult::success(sourceImage);
+    }
     return DevelopImageResult::success(std::move(developedImage));
+}
+
+}  // namespace
+
+// 목적: 기존 global Qt entry를 같은 validation/storage authority에 전달
+// 입력: Qt source와 global params, CPU grant
+// 출력: 기존 global 결과
+DevelopImageResult apply(const QImage& sourceImage, const types::DevelopParams& params, int grantedCpuPermits)
+{
+    return applyImpl(sourceImage, params, grantedCpuPermits, nullptr);
+}
+
+// 목적: sampled local field를 같은 Qt bridge에서 synchronous 처리
+// 입력: Qt source, global params, borrowed field와 CPU grant
+// 출력: 현상된 image 또는 typed 오류
+DevelopImageResult apply(const QImage& sourceImage,
+                         const types::DevelopParams& params,
+                         const LocalExposureGridFieldView& localExposure,
+                         int grantedCpuPermits)
+{
+    return applyImpl(sourceImage, params, grantedCpuPermits, &localExposure);
 }
 
 }  // namespace flexraw::core::develop::qt_adapter

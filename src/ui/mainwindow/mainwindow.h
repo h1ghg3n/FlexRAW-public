@@ -21,9 +21,11 @@
 #include "develop_params.h"
 #include "editor_client.h"
 #include "editor_event_client.h"
+#include "editor_recipe_client.h"
 #include "export_client.h"
 #include "export_defaults_client.h"
 #include "folder_import_client.h"
+#include "preset_client.h"
 #include "preview_presentation_client.h"
 #include "qt_display_presentation_adapter.h"
 #include "source_resolution_client.h"
@@ -39,10 +41,14 @@ class SourceResolutionWidget;
 namespace flexraw::ui::editor
 {
 class DevelopPanel;
+class PresetPanel;
 class PreviewWidget;
+class LocalMaskPanel;
+class LocalMaskOverlay;
+class LocalMaskController;
 }  // namespace flexraw::ui::editor
 
-namespace flexraw::ui::cli
+namespace flexraw::ui::console
 {
 class ConsoleModeWidget;
 }
@@ -57,6 +63,11 @@ namespace flexraw::platform
 class IDisplayProfileService;
 }
 
+namespace flexraw::core::client
+{
+class IRuntimeResourceSettingsClient;
+}
+
 class QScreen;
 class QShowEvent;
 
@@ -67,6 +78,7 @@ class CatalogEditorFacade;
 
 namespace flexraw::ui::mainwindow
 {
+class EdgeDrawerWorkspace;
 class QtActivityAdapter;
 }  // namespace flexraw::ui::mainwindow
 
@@ -79,6 +91,7 @@ class QSettings;
 class QStackedWidget;
 class QTimer;
 class QToolButton;
+class QWidget;
 
 namespace flexraw::ui::mainwindow
 {
@@ -101,11 +114,14 @@ class MainWindow : public QMainWindow
 {
 public:
     // 목적: Flexraw 첫 catalog-to-preview window를 editor session adapter로 초기화
-    // 입력: catalogEditorFacade: GUI와 Folder lifecycle boundary,
+    // 입력: catalogEditorFacade: GUI와 Folder lifecycle boundary, presetClient: Catalog preset use case,
     //       Export command/event/default contract, applicationSettings/profile client, optional Worker health와
     //       Catalog startup notice/settings와 display profile/resolver capability, parent: Qt 부모 widget
+    //       previewEventSource: 같은 Editor authority의 caller-owned source; window/subscription보다 오래 유지
+    //       resourceSettingsClient: optional borrowed Runtime 설정; window와 modal dialog보다 오래 유지
     // 출력: 초기화된 MainWindow 객체
     explicit MainWindow(facade::CatalogEditorFacade& catalogEditorFacade,
+                        core::client::IPresetClient& presetClient,
                         core::client::IExportClient& exportClient,
                         core::client::IExportEventSource& exportEventSource,
                         core::client::IExportDefaultsClient& exportDefaultsClient,
@@ -117,7 +133,15 @@ public:
                         core::client::ICatalogStartupSettingsClient* catalogStartupSettingsClient = nullptr,
                         platform::IDisplayProfileService* displayProfileService = nullptr,
                         facade::DisplayTargetResolver displayTargetResolver = {},
-                        QWidget* parent = nullptr);
+                        QWidget* parent = nullptr,
+                        core::client::IPreviewPresentationEventSource* previewEventSource = nullptr,
+                        core::client::IEditorRecipeClient* editorRecipeClient = nullptr,
+                        core::client::IPreviewEditableSourceClient* previewEditableSourceClient = nullptr,
+                        core::client::IRuntimeResourceSettingsClient* resourceSettingsClient = nullptr);
+    // 목적: controller를 borrowed widgets와 display cache보다 먼저 정리
+    // 입력: 없음
+    // 출력: outliving Runtime client lifetime 보존
+    ~MainWindow() override;
 
 protected:
     // 목적: explicit save policy에서 dirty catalog edit의 종료 전 저장 여부 확인
@@ -131,6 +155,30 @@ protected:
     void showEvent(QShowEvent* event) override;
 
 private:
+    // 목적: optional Mask leaf와 presentation owner 연결
+    // 입력: 없음
+    // 출력: capability 없으면 기존 UI 유지
+    void initializeLocalMasks();
+    // 목적: 사용자 Mask entry/exit 조립
+    // 입력: enabled: action 선택
+    // 출력: 성공한 attachment만 활성 표시
+    void setLocalMaskEditingEnabled(bool enabled);
+    // 목적: 승인된 전환 전에 own draft를 확정하고 Tool 해제
+    // 입력: 없음
+    // 출력: 외부 draft/실패면 false
+    bool finishLocalMasks();
+    // 목적: 명시 Save/source/Undo의 active draft guard
+    // 입력: 없음
+    // 출력: draft가 없으면 true
+    bool requireNoLocalDraft();
+    // 목적: host ownership 변경 후 matching Normal 복귀
+    // 입력: active/token: controller가 받은 값
+    // 출력: stale cache를 표시하지 않는 role 전환
+    void localMaskOwnershipChanged(bool active, core::client::PreviewSourceBindingToken token);
+    // 목적: 전체 neutral snapshot을 UI에 반영
+    // 입력: snapshot: authoritative owner 값
+    // 출력: echo 없는 global/history/action 표시
+    void presentEditorSnapshot(const core::client::EditorSnapshot& snapshot);
     // 목적: status bar의 compact Activity label, indeterminate progress와 cancel control 구성
     // 입력: 없음
     // 출력: 초기에는 숨겨진 Activity presentation widget 생성
@@ -171,6 +219,36 @@ private:
     // 출력: RAII subscription 보관 또는 구조화된 오류 logging
     void subscribeToSourceResolutionEvents();
 
+    // 목적: active Catalog의 사용자 preset 목록을 panel state와 동기화
+    // 입력: preferredPresetId: 저장·갱신 뒤 유지할 optional preset identity
+    // 출력: 목록 조회와 presentation 갱신에 성공했으면 true
+    bool refreshPresets(std::optional<core::client::ClientPresetId> preferredPresetId = std::nullopt);
+
+    // 목적: 현재 Editor 보정값을 geometry 제외 사용자 preset으로 저장
+    // 입력: name: 표시 이름, category: optional 분류 이름
+    // 출력: 저장 결과와 갱신된 목록을 panel/status에 반영
+    void saveCurrentPreset(const QString& name, const QString& category);
+
+    // 목적: 선택한 Catalog preset을 현재 Editor Photo에 적용
+    // 입력: presetId: Catalog-scoped preset identity
+    // 출력: Editor projection과 Preview lifecycle 갱신
+    void applyPreset(qint64 presetId);
+
+    // 목적: 사용자 확인 뒤 선택한 Catalog preset을 삭제
+    // 입력: presetId: Catalog-scoped identity, label: confirmation용 표시 text
+    // 출력: 삭제 성공 시 목록 갱신
+    void removePreset(qint64 presetId, const QString& label);
+
+    // 목적: Preset typed error를 localized 사용자 문구와 diagnostics log로 분리
+    // 입력: error: frontend-neutral code와 technical diagnostics
+    // 출력: technical detail 없는 status 표시와 stale 목록 보정
+    void presentPresetError(const core::client::ClientError& error);
+
+    // 목적: Preset typed error code를 localized 사용자 안내로 변환
+    // 입력: code: frontend-neutral common error category
+    // 출력: technical detail이 포함되지 않은 상태 문구
+    [[nodiscard]] QString presetFailureMessage(core::client::ClientErrorCode code) const;
+
     // 목적: immutable Preview snapshot/event를 image·analysis·status presentation에 반영
     // 입력: event: initial state, frame update, warning 또는 terminal
     // 출력: PreviewWidget과 DevelopPanel 표시 갱신
@@ -181,10 +259,81 @@ private:
     // 출력: 비교 frame·action 상태 갱신
     void handlePreviewComparisonEvent(const core::client::PreviewPresentationEvent& event);
 
+    // 목적: crop-edit snapshot과 lifecycle을 full-frame overlay presentation에 반영
+    // 입력: event: immutable crop editing snapshot/transition
+    // 출력: crop action, display slot과 PreviewWidget transient state 갱신
+    void handlePreviewCropEditingEvent(const core::client::PreviewPresentationEvent& event);
+
+    // 목적: bounded source-detail snapshot과 lifecycle을 current Preview camera에 투영
+    // 입력: event: immutable detail transition 또는 initial snapshot
+    // 출력: retained detail frame, fallback 상태와 diagnostics 갱신
+    void handlePreviewDetailEvent(const core::client::PreviewPresentationEvent& event);
+
+    // 목적: PreviewWidget camera가 계산한 visible source region을 Product command로 전달
+    // 입력: sourceFrameRequestId: current Final identity, region: bounded crop-local source 범위
+    // 출력: accepted detail lifecycle 시작 또는 Standard fallback 안내
+    void requestPreviewDetail(core::client::PreviewRequestId sourceFrameRequestId,
+                              const core::client::PreviewSourceRegion& region);
+
+    // 목적: source projection 종료를 authoritative detail command 해제로 전달
+    // 입력: 없음
+    // 출력: retained detail slot과 Product detail lifecycle 해제
+    void clearPreviewDetail();
+
+    // 목적: 활성 Normal/Crop의 accepted Final parent를 source camera에 연결
+    // 입력: 없음
+    // 출력: exact 또는 legacy reference와 100% action 갱신
+    void updatePreviewSourceReference();
+
+    // 목적: 검증된 Normal frame의 pixels·analysis·Final reference 표시
+    // 입력: frame: 현재 identity의 frame snapshot
+    // 출력: camera basis와 raster-local clipping에 맞는 presentation
+    void presentNormalPreview(const core::client::PreviewFrameSnapshot& frame);
+
     // 목적: Before·Split GUI mode를 Core 비교 command와 동기화
     // 입력: split: 분할 표시 여부, enabled: 선택한 action의 활성 상태
     // 출력: 비교 요청 또는 After 표시 복귀
     void setPreviewComparisonMode(bool split, bool enabled);
+
+    // 목적: Crop action 상태를 Core full-frame source command와 동기화
+    // 입력: enabled: crop tool 활성화 여부
+    // 출력: accepted source를 기다리거나 일반 Preview로 복귀
+    void setCropEditingEnabled(bool enabled);
+
+    // 목적: GUI-owned crop draft를 기존 adjustment transaction으로 한 번 commit
+    // 입력: crop: orientation 적용 full-frame 기준 normalized rectangle
+    // 출력: whole-recipe update와 one-step undo history가 성공했으면 true
+    [[nodiscard]] bool commitCropGesture(const core::types::NormalizedCrop& crop);
+
+    // 목적: 현재 crop draft를 commit하고 crop editing session 종료
+    // 입력: 없음
+    // 출력: commit 또는 no-op 성공 시 session 종료
+    void applyCropEditing();
+
+    // 목적: 현재 crop draft를 폐기하고 committed Crop을 유지한 채 session 종료
+    // 입력: 없음
+    // 출력: Product crop 변경 없이 crop source 해제
+    void cancelCropEditing();
+
+    // 목적: 선택적으로 current draft를 commit한 뒤 crop source와 presentation 종료
+    // 입력: commitDraft: true이면 session 종료 전에 current draft commit
+    // 출력: 요청한 commit과 source 해제가 모두 성공하면 true
+    [[nodiscard]] bool finishCropEditing(bool commitDraft);
+
+    // 목적: Core invalidation 뒤 GUI-owned crop presentation만 폐기
+    // 입력: 없음
+    // 출력: action, controls, retained frame과 PreviewWidget state 초기화
+    void clearCropEditingPresentation();
+
+    // 목적: 현재 committed crop을 full-frame identity로 reset
+    // 입력: 없음
+    // 출력: 기존 adjustment transaction으로 reset commit
+    void resetCrop();
+
+    // 목적: 현재 rotation과 committed crop을 한 recipe로 합성해 90도 회전
+    // 입력: delta: clockwise 또는 counterclockwise right-angle rotation
+    // 출력: 기존 adjustment transaction의 one-step history로 전체 recipe 갱신
+    void rotateCurrentPhoto(core::types::RightAngleRotation delta);
 
     // 목적: immutable Catalog thumbnail frame/issue/terminal을 list presentation에 반영
     // 입력: event: initial state 또는 window lifecycle transition
@@ -433,6 +582,16 @@ private:
     // 출력: 저장 성공 또는 저장할 dirty state가 없으면 true
     [[nodiscard]] bool persistCurrentPhoto();
 
+    // 목적: Editor 전환 전 진행 중 Adjustment를 끝내고 persistence mode별 책임 적용
+    // 입력: 없음
+    // 출력: Runtime 전환 command를 계속 호출할 수 있으면 true
+    [[nodiscard]] bool prepareEditorTransition();
+
+    // 목적: page navigation 전 Runtime-owned selection flush와 clear command 실행
+    // 입력: 없음
+    // 출력: selection이 해제됐거나 원래 없으면 true, flush 실패면 false
+    [[nodiscard]] bool releaseEditorSelectionForNavigation();
+
     // 목적: catalog 전환 또는 window 종료 전에 dirty edit의 저장·폐기·취소 의사 확인
     // 입력: 없음
     // 출력: 호출자가 전환을 계속해도 되면 true
@@ -478,17 +637,51 @@ private:
     // 출력: 없음
     void updateEditorStateUi(const core::orchestration::EditorState& state);
 
+    // 목적: Runtime-owned Develop persistence state를 지속적인 status label로 투영
+    // 입력: snapshot: mode, Clean/Pending/Failed와 optional typed error
+    // 출력: selection과 persistence state에 맞는 localized 상태 표시
+    void updateEditorPersistenceUi(const core::client::EditorSnapshot& snapshot);
+
+    // 목적: typed persistence error를 technical detail 없는 localized 재시도 문구로 변환
+    // 입력: code: frontend-neutral ClientError category
+    // 출력: 사용자가 원인과 explicit Save 재시도를 이해할 수 있는 문구
+    [[nodiscard]] QString persistenceFailureMessage(core::client::ClientErrorCode code) const;
+
     // 목적: 현재 사진 state에 맞춰 Save, undo와 redo action 활성화 갱신
     // 입력: 없음
     // 출력: 없음
     void updateEditorActions();
 
     catalog::CatalogListWidget* m_catalogWidget{nullptr};
+    editor::PresetPanel* m_presetPanel{nullptr};
     editor::DevelopPanel* m_developPanel{nullptr};
     catalog::SourceResolutionWidget* m_sourceResolutionWidget{nullptr};
     editor::PreviewWidget* m_previewWidget{nullptr};
     std::unique_ptr<facade::QtDisplayPresentationAdapter> m_displayPresentationAdapter;
-    cli::ConsoleModeWidget* m_consoleWidget{nullptr};
+    enum class EditorViewRole
+    {
+        Normal,
+        Crop,
+        Mask
+    };
+    EditorViewRole m_viewRole{EditorViewRole::Normal};
+    editor::LocalMaskPanel* m_localMaskPanel{nullptr};
+    QWidget* m_localMaskContainer{nullptr};
+    editor::LocalMaskOverlay* m_localMaskOverlay{nullptr};
+    QAction* m_localMaskAction{nullptr};
+    QLabel* m_histogramContextLabel{nullptr};
+    bool m_maskEntryPending{false};
+    bool m_globalGestureStarted{false};
+    bool m_presentingEditorSnapshot{false};
+    std::optional<core::client::PreviewFrameSnapshot> m_cachedNormalFrame;
+    core::client::PreviewSourceBindingToken m_cachedNormalToken;
+    std::optional<core::client::PreviewEditableSourceFrameSnapshot> m_maskDisplayFrame;
+    std::optional<core::client::PreviewDetailFrameSnapshot> m_maskDisplayDetail;
+    std::optional<core::client::PreviewComparisonCommandState> m_pendingComparisonCommand;
+    core::client::ClientPhotoId m_pendingComparisonPhotoId;
+    core::client::PreviewSourceBindingToken m_pendingComparisonSourceToken;
+    std::unique_ptr<editor::LocalMaskController> m_localMaskController;
+    console::ConsoleModeWidget* m_consoleWidget{nullptr};
     core::client::ICatalogPhotoClient* m_catalogPhotoClient{nullptr};
     core::client::ICatalogCullingClient* m_catalogCullingClient{nullptr};
     core::client::ICatalogInclusionClient* m_catalogInclusionClient{nullptr};
@@ -496,6 +689,9 @@ private:
     core::client::ICatalogFolderClient* m_catalogFolderClient{nullptr};
     core::client::ICatalogSessionClient* m_catalogSessionClient{nullptr};
     core::client::IEditorClient* m_editorClient{nullptr};
+    core::client::IEditorRecipeClient* m_editorRecipeClient{nullptr};
+    core::client::IPreviewEditableSourceClient* m_previewEditableSourceClient{nullptr};
+    core::client::IRuntimeResourceSettingsClient* m_resourceSettingsClient{nullptr};
     core::client::IEditorStateEventSource* m_editorStateEventSource{nullptr};
     core::client::IFolderImportClient* m_folderImportClient{nullptr};
     core::client::IFolderImportEventSource* m_folderImportEventSource{nullptr};
@@ -503,9 +699,12 @@ private:
     core::client::ICatalogThumbnailEventSource* m_catalogThumbnailEventSource{nullptr};
     core::client::IPreviewPresentationClient* m_previewPresentationClient{nullptr};
     core::client::IPreviewComparisonClient* m_previewComparisonClient{nullptr};
+    core::client::IPreviewCropEditingClient* m_previewCropEditingClient{nullptr};
+    core::client::IPreviewDetailClient* m_previewDetailClient{nullptr};
     core::client::IPreviewPresentationEventSource* m_previewPresentationEventSource{nullptr};
     core::client::ISourceResolutionClient* m_sourceResolutionClient{nullptr};
     core::client::ISourceResolutionEventSource* m_sourceResolutionEventSource{nullptr};
+    core::client::IPresetClient* m_presetClient{nullptr};
     QtActivityAdapter* m_activityAdapter{nullptr};
     core::client::EditorStateSubscriptionHandle m_editorStateSubscription;
     core::client::ActivitySubscriptionHandle m_activitySubscription;
@@ -523,11 +722,24 @@ private:
     core::client::ICatalogStartupSettingsClient* m_catalogStartupSettingsClient{nullptr};
     CatalogStartupNotice m_catalogStartupNotice;
     QStackedWidget* m_contentStack{nullptr};
+    EdgeDrawerWorkspace* m_workspace{nullptr};
+    QLabel* m_persistenceLabel{nullptr};
     QLabel* m_activityLabel{nullptr};
     QProgressBar* m_activityProgressBar{nullptr};
     QToolButton* m_cancelActivityButton{nullptr};
     QTimer* m_activityHideTimer{nullptr};
     std::optional<core::client::ActivityId> m_cancelActivityId;
+    std::optional<core::client::PreviewExactDetailParent> m_normalDetailParent;
+    std::optional<core::client::PreviewExactDetailParent> m_cropDetailParent;
+    std::optional<core::client::PreviewRequestId> m_legacyNormalRequest;
+    std::optional<core::client::PreviewSourceGeometry> m_legacyNormalGeometry;
+    std::optional<core::client::PreviewFrameProjection> m_presentedCropProjection;
+    std::optional<core::client::ClientPhotoId> m_presentedPreviewPhoto;
+    core::client::PreviewSourceBindingToken m_presentedSourceToken;
+    bool m_normalHasPixels{false};
+    bool m_cropHasPixels{false};
+    bool m_normalHasCanonicalProjection{false};
+    core::client::PreviewPresentationEventSequence m_lastPreviewEventSequence;
     QAction* m_newCatalogAction{nullptr};
     QAction* m_openCatalogAction{nullptr};
     QAction* m_closeCatalogAction{nullptr};
@@ -539,8 +751,17 @@ private:
     QAction* m_undoDevelopAction{nullptr};
     QAction* m_redoDevelopAction{nullptr};
     QAction* m_settingsAction{nullptr};
+    QAction* m_distractionFreeAction{nullptr};
+    QAction* m_hardClippingOverlayAction{nullptr};
+    QAction* m_sourcePixelsAction{nullptr};
     QAction* m_beforePreviewAction{nullptr};
     QAction* m_splitPreviewAction{nullptr};
+    QAction* m_cropAction{nullptr};
+    QAction* m_resetCropAction{nullptr};
+    QAction* m_rotateCounterclockwiseAction{nullptr};
+    QAction* m_rotateClockwiseAction{nullptr};
+    QWidget* m_cropControlsWidget{nullptr};
+    QToolButton* m_applyCropButton{nullptr};
     QAction* m_createProjectAction{nullptr};
     QAction* m_renameProjectAction{nullptr};
     QAction* m_removeProjectAction{nullptr};
@@ -562,8 +783,7 @@ private:
     std::optional<core::client::CatalogPhotoPageRequest> m_catalogPhotoPageRequest;
     std::optional<QString> m_catalogFolderPath;
     std::optional<core::catalog::ProjectId> m_catalogProjectId;
-    core::client::CatalogInclusionFilter m_catalogInclusionFilter{
-        core::client::CatalogInclusionFilter::IncludedOnly};
+    core::client::CatalogInclusionFilter m_catalogInclusionFilter{core::client::CatalogInclusionFilter::IncludedOnly};
     core::client::CatalogCullingFilter m_catalogCullingFilter{core::client::CatalogCullingFilter::All};
     QHash<qint64, core::client::SourceRequestId> m_sourceResolutionRequests;
     bool m_folderOperationActive{false};

@@ -12,6 +12,7 @@
 #include "catalog_photo_page.h"
 #include "catalog_project.h"
 #include "develop_params.h"
+#include "develop_recipe.h"
 #include "error.h"
 #include "operation_types.h"
 #include "result.h"
@@ -32,6 +33,7 @@ struct CatalogPhotoState
     types::DevelopRevision persistedRevision{0};
     bool sourceProcessingAllowed{false};
     std::optional<types::RequestId> sourceVerificationRequestId;
+    types::LocalMaskDocument localMasks;
 };
 
 struct CatalogImportSummary

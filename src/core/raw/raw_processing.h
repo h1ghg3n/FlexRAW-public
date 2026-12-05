@@ -144,6 +144,18 @@ struct RawDecodeError
 
 using RawDecodeResult = types::Result<RawDecodedRaster8, RawDecodeError>;
 
+struct RawSourceGeometry
+{
+    std::uint32_t width{0};
+    std::uint32_t height{0};
+    std::uint8_t sourceOrientation{1};
+};
+
+// 목적: 실제 RAW observation과 pending transform에서 oriented full geometry proof 생성
+// 입력: 아직 storage를 소비하지 않은 decoded raster
+// 출력: 지원하는 right-angle provenance 또는 unknown/inconsistent이면 빈 값
+[[nodiscard]] std::optional<RawSourceGeometry> resolveRawSourceGeometry(const RawDecodedRaster8& raster) noexcept;
+
 // 목적: LibRaw source flip 값을 project-owned pending orientation으로 변환
 // 입력: sourceFlip: LibRaw가 보고한 flip 또는 degree 값
 // 출력: downstream이 적용할 neutral orientation

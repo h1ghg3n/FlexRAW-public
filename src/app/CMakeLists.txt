@@ -5,6 +5,8 @@ add_library(flexraw_app STATIC)
 target_sources(flexraw_app PRIVATE
     application_context.cpp
     application_context.h
+    desktop_launch_options.cpp
+    desktop_launch_options.h
     managed_catalog_session.cpp
     managed_catalog_session.h
 )

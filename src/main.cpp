@@ -4,6 +4,7 @@
 #include <QCoreApplication>
 
 #include "application_context.h"
+#include "desktop_launch_options.h"
 #include "log.h"
 
 namespace
@@ -18,13 +19,15 @@ int runDesktopProcess(int argc, char* argv[])
     QCoreApplication::setOrganizationName(QStringLiteral("Flexraw"));
     QCoreApplication::setApplicationName(QStringLiteral("Flexraw"));
     QCoreApplication::setApplicationVersion(QStringLiteral(FLEXRAW_VERSION_STRING));
+    const auto options = flexraw::app::parseDesktopLaunchOptions(app.arguments());
     flexraw::core::util::initializeLogging();
     LOG_INFO("app", "Flexraw process started");
 
     int exitCode = 0;
 
     {
-        flexraw::app::ApplicationContext applicationContext;
+        flexraw::app::ApplicationContext applicationContext(options.localMaskEditingAvailable,
+                                                            options.isolatedProfileRoot);
         applicationContext.mainWindow().show();
         exitCode = app.exec();
     }

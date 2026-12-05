@@ -199,7 +199,7 @@ void QtDisplayPresentationAdapter::clearFrame(DisplayPresentationSlot slot)
 }
 
 // 목적: current target/profile generation에 대응하는 slot image 조회
-// 입력: slot: current 또는 comparison surface
+// 입력: slot: current/comparison/crop-edit surface
 // 출력: current transformed image, sRGB fallback 또는 frame이 없으면 null image
 QImage QtDisplayPresentationAdapter::presentedFrame(DisplayPresentationSlot slot) const
 {
@@ -252,7 +252,20 @@ const QByteArray& QtDisplayPresentationAdapter::profileHash() const noexcept
 // 출력: m_frames의 유효 index
 std::size_t QtDisplayPresentationAdapter::slotIndex(DisplayPresentationSlot slot) noexcept
 {
-    return slot == DisplayPresentationSlot::Current ? 0U : 1U;
+    switch (slot)
+    {
+    case DisplayPresentationSlot::Current:
+        return 0U;
+    case DisplayPresentationSlot::Comparison:
+        return 1U;
+    case DisplayPresentationSlot::CropEditing:
+        return 2U;
+    case DisplayPresentationSlot::Detail:
+        return 3U;
+    case DisplayPresentationSlot::EditableTool:
+        return 4U;
+    }
+    return 0U;
 }
 
 // 목적: stored source frame을 active profile 또는 sRGB fallback으로 다시 투영
@@ -285,13 +298,16 @@ void QtDisplayPresentationAdapter::reprojectFrame(DisplayPresentationSlot slot)
     cached.presentationGeneration = m_presentationGeneration;
 }
 
-// 목적: 두 presentation slot의 retained source를 새 target/profile로 다시 투영
+// 목적: 세 presentation slot의 retained source를 새 target/profile로 다시 투영
 // 입력: 없음
-// 출력: current와 comparison cache가 같은 generation으로 갱신됨
+// 출력: current/comparison/crop-edit cache가 같은 generation으로 갱신됨
 void QtDisplayPresentationAdapter::reprojectFrames()
 {
     reprojectFrame(DisplayPresentationSlot::Current);
     reprojectFrame(DisplayPresentationSlot::Comparison);
+    reprojectFrame(DisplayPresentationSlot::CropEditing);
+    reprojectFrame(DisplayPresentationSlot::Detail);
+    reprojectFrame(DisplayPresentationSlot::EditableTool);
 }
 
 }  // namespace flexraw::ui::facade

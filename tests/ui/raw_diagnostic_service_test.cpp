@@ -2,7 +2,7 @@
 
 #include "raw_diagnostic_service.h"
 
-namespace flexraw::ui::cli
+namespace flexraw::ui::console
 {
 namespace
 {
@@ -36,4 +36,4 @@ TEST(RawDiagnosticServiceTest, RejectsMissingInput)
 }
 
 }  // namespace
-}  // namespace flexraw::ui::cli
+}  // namespace flexraw::ui::console

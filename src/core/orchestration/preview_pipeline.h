@@ -17,6 +17,12 @@ struct PreviewPipelineFrame
     develop::ImageHistogram histogram;
     develop::ClippingSummary clipping;
     PreviewOperationStats stats;
+    develop::HardClippingMap hardClippingMap;
+    std::optional<QSize> sourceSize;
+    std::optional<PreviewEditableSourceGeometry> editableSourceGeometry;
+    // Sampling proof만 보관합니다. B2의 source binding 검증 전에는 Editor editable projection으로 승격하지 않습니다.
+    std::optional<PreviewEditableSourceGeometry> samplingGeometry;
+    std::optional<types::SourceReadBinding> sourceBinding;
 };
 
 using PreviewPipelineResult = types::Result<PreviewPipelineFrame, types::CoreError>;

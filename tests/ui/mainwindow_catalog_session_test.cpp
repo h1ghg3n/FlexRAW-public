@@ -29,6 +29,7 @@
 #include "qt_source_resolution_event_source.h"
 #include "qt_worker_profile_settings_adapter.h"
 #include "test_path_identity_service.h"
+#include "test_preset_client.h"
 
 namespace flexraw::ui::mainwindow
 {
@@ -77,6 +78,7 @@ TEST(MainWindowCatalogSessionTest, PresentsStartupRecoveryAndGuardsFolderBrowsin
     settings::QtExportSettingsAdapter exportDefaults(applicationSettings);
     export_::QtExportClientAdapter exportAdapter(exportOrchestrator, workerProfiles);
     MainWindow window(catalogEditorFacade,
+                      ::flexraw::ui::test_support::emptyPresetClient(),
                       exportAdapter,
                       exportAdapter,
                       exportDefaults,

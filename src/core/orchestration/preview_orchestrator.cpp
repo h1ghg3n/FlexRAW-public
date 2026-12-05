@@ -72,7 +72,8 @@ namespace
 {
     const bool hasCatalogIdentity = types::isValidPhotoId(request.photo.photoId);
     const bool hasTransientIdentity = !request.photo.transientKey.isEmpty();
-    if (hasCatalogIdentity == hasTransientIdentity || request.source.path.isEmpty())
+    if (hasCatalogIdentity == hasTransientIdentity || request.source.path.isEmpty() ||
+        !client::isValidPreviewFrameRole(request.role))
     {
         return types::CoreError{
             types::ErrorCode::InvalidArgument,
