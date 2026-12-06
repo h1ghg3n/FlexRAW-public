@@ -19,7 +19,7 @@
 
 - Windows Release/Debug, staged Desktop runtime, Linux x64 portable processing과 Linux ARM64 native processing 검증을 통과했습니다.
 - Linux x64 데스크톱은 전체 테스트와 WSLg 실행을 확인했습니다. Linux Worker/Desktop 배포 패키지를 만드는 `scripts/finalize-linux-public-release.sh`를 추가했습니다.
-- 0.4.0 binary package(Windows x64 Desktop, Linux x64 Desktop, Linux x64 Worker)와 `v0.4.0` tag는 이 source의 최종 package 검증 뒤 별도로 게시합니다.
+- `v0.4.0` tag(`2129321`)에서 Windows x64 Desktop, Linux x64 Desktop, Linux x64 Worker 패키지를 다시 빌드해 SHA-256 checksum과 함께 [GitHub Release](https://github.com/h1ghg3n/FlexRAW-public/releases/tag/v0.4.0)에 게시했습니다.
 
 ## 0.3.0
 
