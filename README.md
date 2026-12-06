@@ -14,12 +14,12 @@ RAW 사진을 정리하고 보정해서 내보내는 데스크톱 편집기입�
 
 ## 다운로드
 
-[GitHub Releases](https://github.com/h1ghg3n/FlexRAW-public/releases)에서 받을 수 있습니다.
+최신 버전은 [FlexRAW 0.4.0 Release](https://github.com/h1ghg3n/FlexRAW-public/releases/tag/v0.4.0)에서 받을 수 있습니다.
 
 | 파일 | 내용 |
 |---|---|
 | `Flexraw-0.4.0-windows-x64.zip` | Windows 데스크톱 앱. 압축을 풀고 `flexraw.exe`를 실행합니다. |
-| `Flexraw-0.4.0-linux-x64-desktop.tar.gz` | Linux 데스크톱 앱. X11(또는 XWayland) 환경, glibc 2.38 이상(Ubuntu 24.04, Debian 13 등)이 필요합니다. |
+| `Flexraw-0.4.0-linux-x64-desktop.tar.gz` | Linux 데스크톱 앱. X11(또는 XWayland) 환경, glibc 2.38 이상(Ubuntu 24.04, Debian 13 등)이 필요합니다. 실행이 안 되면 `libxcb-cursor0`, `libxkbcommon-x11-0` 설치 여부를 확인해 주세요. |
 | `Flexraw-0.4.0-linux-x64-worker.tar.gz` | 다른 컴퓨터의 내보내기 작업을 대신 처리하는 Render Worker입니다. |
 
 각 파일 옆의 `.sha256`으로 내려받은 파일을 확인할 수 있습니다. 설치 프로그램과 코드 서명은 아직 없습니다.
