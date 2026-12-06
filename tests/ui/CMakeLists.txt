@@ -73,6 +73,10 @@ target_compile_definitions(flexraw_ui_tests PRIVATE
     FLEXRAW_UI_TEST_TEMP_PATH="${CMAKE_CURRENT_BINARY_DIR}/temp"
 )
 
+# Static Qt on Linux links only the default platform plugin; ui_test_main selects "minimal".
+if(NOT WIN32 AND TARGET Qt6::QMinimalIntegrationPlugin)
+    qt_import_plugins(flexraw_ui_tests INCLUDE Qt6::QMinimalIntegrationPlugin)
+endif()
 include(GoogleTest)
 
 gtest_discover_tests(flexraw_ui_tests
