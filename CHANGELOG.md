@@ -13,11 +13,13 @@
 - `Performance` 설정에서 프리뷰 CPU와 Local 내보내기 상한을 지정하고 실제 적용 상태를 확인할 수 있습니다. 두 경로는 같은 CPU 상한을 공유하며, 변경값은 재시작 후 적용됩니다.
 - 선형/원형 로컬 마스크와 Local EV를 프리뷰, 저장된 편집값과 Local 내보내기에 연결했습니다. 일반 실행에서는 비활성이며 `--local-mask-review-profile <절대 경로>`로 실행한 검수용 별도 프로필에서만 제공합니다.
 - 프리뷰와 내보내기의 래스터 입력 방향, 색 공간과 sampling 정합성을 맞췄습니다.
+- Linux x64 데스크톱 빌드를 추가했습니다. X11(Wayland 세션에서는 XWayland)에서 실행되며 glibc 2.38 이상이 필요합니다.
 
 ### 검증과 배포
 
 - Windows Release/Debug, staged Desktop runtime, Linux x64 portable processing과 Linux ARM64 native processing 검증을 통과했습니다.
-- 0.4.0 binary package와 `v0.4.0` tag는 이 source의 최종 package 검증 뒤 별도로 게시합니다.
+- Linux x64 데스크톱은 전체 테스트와 WSLg 실행을 확인했습니다. Linux Worker/Desktop 배포 패키지를 만드는 `scripts/finalize-linux-public-release.sh`를 추가했습니다.
+- 0.4.0 binary package(Windows x64 Desktop, Linux x64 Desktop, Linux x64 Worker)와 `v0.4.0` tag는 이 source의 최종 package 검증 뒤 별도로 게시합니다.
 
 ## 0.3.0
 

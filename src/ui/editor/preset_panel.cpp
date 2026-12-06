@@ -142,7 +142,7 @@ void PresetPanel::setPresets(const std::vector<core::client::PresetSnapshot>& pr
         const QString category = fromClientString(preset.category);
         const QString label = category.isEmpty() ? name : tr("%1 / %2").arg(category, name);
         auto* item = new QListWidgetItem(label, m_presetList);
-        item->setData(Qt::UserRole, preset.presetId.value);
+        item->setData(Qt::UserRole, static_cast<qlonglong>(preset.presetId.value));
         item->setToolTip(label);
         if (preferredPresetId.has_value() && preset.presetId == *preferredPresetId)
         {

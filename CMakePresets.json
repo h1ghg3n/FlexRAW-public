@@ -173,6 +173,24 @@
       }
     },
     {
+      "name": "linux-x64-desktop-release",
+      "displayName": "Linux x64 Desktop Release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/desktop/linux-x64-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "VCPKG_TARGET_TRIPLET": "x64-linux",
+        "FLEXRAW_BUILD_DESKTOP": "ON",
+        "FLEXRAW_BUILD_WORKER": "OFF",
+        "FLEXRAW_BUILD_MCP": "OFF",
+        "FLEXRAW_BUILD_TESTS": "ON",
+        "VCPKG_MANIFEST_NO_DEFAULT_FEATURES": "ON",
+        "VCPKG_MANIFEST_FEATURES": "desktop;tests"
+      }
+    },
+    {
       "name": "linux-wsl-portable-contract-release",
       "displayName": "WSL x64 Portable Contract Release",
       "generator": "Ninja",
@@ -279,6 +297,10 @@
     {
       "name": "cli-windows-release",
       "configurePreset": "windows-msvc-cli-release"
+    },
+    {
+      "name": "desktop-linux-x64-release",
+      "configurePreset": "linux-x64-desktop-release"
     },
     {
       "name": "portable-contract-wsl-release",
@@ -423,6 +445,13 @@
       "name": "cli-windows-release",
       "configurePreset": "windows-msvc-cli-release",
       "configuration": "Release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "desktop-linux-x64-release",
+      "configurePreset": "linux-x64-desktop-release",
       "output": {
         "outputOnFailure": true
       }
