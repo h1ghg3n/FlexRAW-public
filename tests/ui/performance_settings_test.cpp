@@ -187,6 +187,25 @@ protected:
     std::unique_ptr<SettingsDialog> dialog;
 };
 
+TEST_F(PerformanceSettingsTest, DisplaysRuntimeAutoLimitsAndMemoryExplanationWithoutChangingChoice)
+{
+    resources.snapshot.cpuComputePermitsApplication.appliedValue = 30;
+    resources.snapshot.activeRendersApplication.appliedValue = 24;
+    resources.snapshot.savedChoice.cpuComputePermits.rememberedManualValue = 47;
+    resources.snapshot.savedChoice.activeRenders.rememberedManualValue = 39;
+    open();
+    EXPECT_EQ(widget<QComboBox>("performanceCpuMode")->currentText(), QStringLiteral("Auto"));
+    EXPECT_EQ(widget<QComboBox>("performanceLocalMode")->currentText(), QStringLiteral("Auto"));
+    EXPECT_TRUE(widget<QLabel>("performanceCpuApplication")->text().contains(QStringLiteral("30")));
+    EXPECT_TRUE(widget<QLabel>("performanceLocalApplication")->text().contains(QStringLiteral("24")));
+    EXPECT_TRUE(widget<QLabel>("performanceCpuDescription")->text().contains(QStringLiteral("logical threads")));
+    EXPECT_TRUE(widget<QLabel>("performanceLocalDescription")->text().contains(QStringLiteral("resident memory")));
+    EXPECT_EQ(widget<QLineEdit>("performanceCpuManual")->text(), QStringLiteral("47"));
+    EXPECT_EQ(widget<QLineEdit>("performanceLocalManual")->text(), QStringLiteral("39"));
+    press(QDialogButtonBox::Cancel);
+    EXPECT_TRUE(resources.writes.empty());
+}
+
 TEST_F(PerformanceSettingsTest, OptionalPagePreservesExistingOrderAndObjectNameRestoration)
 {
     open(false);
@@ -351,6 +370,26 @@ TEST_F(PerformanceSettingsTest, SharedScopeStartupOverrideAndAppliedStateAreDisp
     press(QDialogButtonBox::Ok);
     EXPECT_TRUE(widget<QLabel>("performanceLocalApplication")->text().contains(QStringLiteral("Restart required")));
     EXPECT_TRUE(widget<QLabel>("performanceCpuStartup")->text().contains(QStringLiteral("Manual: 4")));
+}
+
+TEST_F(PerformanceSettingsTest, RestartNoticeIsAlwaysVisibleAndSaveStatusNamesPendingRestart)
+{
+    exports.fail = true;
+    open();
+    auto* notice = widget<QLabel>("performanceRestartNotice");
+    EXPECT_TRUE(notice->text().contains(QStringLiteral("next time Flexraw starts")));
+    mode(true, c::ResourceLimitMode::Manual);
+    press(QDialogButtonBox::Ok);
+    ASSERT_EQ(1U, resources.writes.size());
+    EXPECT_EQ(QStringLiteral("Performance settings saved."), widget<QLabel>("performanceStatus")->text());
+
+    resources.snapshot.cpuComputePermitsApplication.state = c::ResourceSettingsApplicationState::PendingRestart;
+    mode(true, c::ResourceLimitMode::Auto);
+    press(QDialogButtonBox::Ok);
+    ASSERT_EQ(2U, resources.writes.size());
+    EXPECT_EQ(QStringLiteral("Performance settings saved. Restart Flexraw to apply them."),
+              widget<QLabel>("performanceStatus")->text());
+    EXPECT_FALSE(notice->isHidden());
 }
 
 TEST_F(PerformanceSettingsTest, WriteFailureBlocksOtherPagesAndExplicitRetryPreservesInputs)

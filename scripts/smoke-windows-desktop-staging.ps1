@@ -15,8 +15,8 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$stagingRoot = [IO.Path]::GetFullPath($StagingDirectory)
-$profileRoot = [IO.Path]::GetFullPath($ProfileDirectory)
+$stagingRoot = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($StagingDirectory))
+$profileRoot = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ProfileDirectory))
 if (-not (Test-Path -LiteralPath $stagingRoot -PathType Container)) {
     throw "Desktop staging directory does not exist: $stagingRoot"
 }

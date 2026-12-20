@@ -5,6 +5,8 @@
 
 #include <libraw/libraw.h>
 
+#include "bayer_demosaic.h"
+
 namespace flexraw::core::raw
 {
 namespace
@@ -22,6 +24,55 @@ struct ProcessedImageDeleter
             LibRaw::dcraw_clear_mem(image);
         }
     }
+};
+
+// LibRaw는 X-Trans에서 user_qual이 2 이하이면 1-pass, 생략하거나 3 이상이면 3-pass로 demosaic한다.
+constexpr int XTransSinglePassQuality = 2;
+
+class ProductRawDecoder final : public LibRaw
+{
+public:
+    // 목적: LibRaw decode에서 표준 Bayer demosaic만 project 구현으로 교체
+    // 입력: 없음
+    // 출력: source별 교체 여부를 demosaic 직전에 판정하는 decoder
+    ProductRawDecoder()
+    {
+        callbacks.pre_interpolate_cb = [](void* context) { fromContext(context).selectBayerDemosaic(); };
+    }
+
+private:
+    // 목적: LibRaw callback context를 decoder로 변환
+    // 입력: context: callback을 호출한 LibRaw object
+    // 출력: 이 class의 decoder reference
+    [[nodiscard]] static ProductRawDecoder& fromContext(void* context) noexcept
+    {
+        return *static_cast<ProductRawDecoder*>(static_cast<LibRaw*>(context));
+    }
+
+    // 목적: 검증한 2x2 RGB Bayer에만 교체 demosaic을 연결
+    // 입력: LibRaw가 demosaic 직전까지 준비한 image와 filter 정보
+    // 출력: X-Trans, 4색, 회전 배치와 작은 image는 LibRaw 기본 demosaic 유지
+    void selectBayerDemosaic() noexcept
+    {
+        m_bayerPattern = bayerPatternFromFilters(imgdata.idata.filters, imgdata.idata.colors);
+        const bool supported = m_bayerPattern.has_value() &&
+                               libraw_internal_data.internal_output_params.fuji_width == 0 &&
+                               imgdata.sizes.width >= MinimumBayerDemosaicDimension &&
+                               imgdata.sizes.height >= MinimumBayerDemosaicDimension;
+        callbacks.interpolate_bayer_cb = supported ? &ProductRawDecoder::interpolateBayer : nullptr;
+    }
+
+    // 목적: LibRaw image buffer에서 demosaic 실행
+    // 입력: context: callback을 호출한 LibRaw object
+    // 출력: image의 세 color 갱신; std::bad_alloc은 dcraw_process가 오류 status로 변환
+    static void interpolateBayer(void* context)
+    {
+        ProductRawDecoder& decoder = fromContext(context);
+        demosaicBayer(
+            decoder.imgdata.image, decoder.imgdata.sizes.width, decoder.imgdata.sizes.height, *decoder.m_bayerPattern);
+    }
+
+    std::optional<BayerPattern> m_bayerPattern;
 };
 
 using ProcessedImagePtr = std::unique_ptr<libraw_processed_image_t, ProcessedImageDeleter>;
@@ -169,6 +220,24 @@ RawOrientation rawOrientationFromSourceFlip(const int sourceFlip) noexcept
     }
 }
 
+// 목적: RAW pixel을 unpack하지 않고 원본 header의 유효 영상 면적 조회
+// 입력: path — native filesystem RAW 경로
+// 출력: 원본 pixel 수 또는 열기 실패·크기 미확인 시 빈 값
+std::optional<std::uint64_t> readRawSourcePixels(const std::filesystem::path& path)
+{
+    LibRaw decoder;
+    if (path.empty() || decoder.open_file(path.c_str()) != LIBRAW_SUCCESS)
+    {
+        return std::nullopt;
+    }
+    const auto& sizes = decoder.imgdata.sizes;
+    if (sizes.width == 0 || sizes.height == 0)
+    {
+        return std::nullopt;
+    }
+    return static_cast<std::uint64_t>(sizes.width) * sizes.height;
+}
+
 RawDecodeResult decodeRawRaster8(const std::filesystem::path& path)
 {
     if (path.empty())
@@ -176,7 +245,7 @@ RawDecodeResult decodeRawRaster8(const std::filesystem::path& path)
         return RawDecodeResult::failure(RawDecodeError{RawDecodeErrorCode::InvalidPath});
     }
 
-    LibRaw decoder;
+    ProductRawDecoder decoder;
     int status = decoder.open_file(path.c_str());
     if (status != LIBRAW_SUCCESS)
     {
@@ -189,6 +258,10 @@ RawDecodeResult decodeRawRaster8(const std::filesystem::path& path)
     decoder.imgdata.params.use_camera_wb = 1;
     decoder.imgdata.params.gamm[0] = 1.0 / 2.4;
     decoder.imgdata.params.gamm[1] = 12.92;
+    if (decoder.imgdata.idata.filters == LIBRAW_XTRANS)
+    {
+        decoder.imgdata.params.user_qual = XTransSinglePassQuality;
+    }
 
     status = decoder.unpack();
     if (status != LIBRAW_SUCCESS)

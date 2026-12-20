@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <functional>
 #include <limits>
@@ -195,11 +196,11 @@ std::unique_ptr<ProductRuntime> connectLocal(std::unique_ptr<RuntimePreviewResou
 std::unique_ptr<RuntimePreviewResources> localResources(const QString& path,
                                                         RuntimeResourceLaunchOverrides overrides = {})
 {
-    return std::make_unique<RuntimePreviewResources>(std::make_unique<QSettings>(path, QSettings::IniFormat),
-                                                     overrides);
+    return std::make_unique<RuntimePreviewResources>(
+        std::make_unique<QSettings>(path, QSettings::IniFormat), overrides, false, 8);
 }
 
-TEST(RuntimeLocalExportResourcesTest, UsesAutoFourAndIndependentScopesOnlyAfterConnection)
+TEST(RuntimeLocalExportResourcesTest, UsesDetectedAutoAndIndependentScopesOnlyAfterConnection)
 {
     QTemporaryDir directory;
     ASSERT_TRUE(directory.isValid());
@@ -215,7 +216,7 @@ TEST(RuntimeLocalExportResourcesTest, UsesAutoFourAndIndependentScopesOnlyAfterC
     EXPECT_EQ(loaded.value().activeRendersApplication.state, ResourceSettingsApplicationState::Applied);
     EXPECT_EQ(loaded.value().activeRendersApplication.scopes,
               std::vector<ResourceSettingsScope>{ResourceSettingsScope::LocalExport});
-    EXPECT_EQ(loaded.value().cpuComputePermitsApplication.appliedValue, 1U);
+    EXPECT_EQ(loaded.value().cpuComputePermitsApplication.appliedValue, 6U);
     EXPECT_EQ(loaded.value().cpuComputePermitsApplication.scopes,
               std::vector<ResourceSettingsScope>{ResourceSettingsScope::DesktopPreview});
     EXPECT_EQ(loaded.value().profileApplication.state, ResourceSettingsApplicationState::ConfiguredOnly);
@@ -251,7 +252,10 @@ TEST(RuntimeLocalExportResourcesTest, WriteFailureKeepsBothAppliedLimitsAndSaved
     const auto format =
         QSettings::registerFormat("local-resource-write-fault", readEmptyLocalSettings, refuseLocalSettingsWrite);
     auto resources =
-        std::make_unique<RuntimePreviewResources>(std::make_unique<QSettings>(directory.filePath("fault.ini"), format));
+        std::make_unique<RuntimePreviewResources>(std::make_unique<QSettings>(directory.filePath("fault.ini"), format),
+                                                  RuntimeResourceLaunchOverrides{},
+                                                  false,
+                                                  8);
     auto runtime =
         connectLocal(std::move(resources), std::make_shared<LocalWorkObservation>(), directory.filePath("cache"));
     auto* client = runtime->resourceSettingsClient();
@@ -266,7 +270,7 @@ TEST(RuntimeLocalExportResourcesTest, WriteFailureKeepsBothAppliedLimitsAndSaved
     const auto after = client->resourceSettings();
     ASSERT_TRUE(after.hasValue());
     EXPECT_EQ(after.value().savedChoice, before.value().savedChoice);
-    EXPECT_EQ(after.value().cpuComputePermitsApplication.appliedValue, 1U);
+    EXPECT_EQ(after.value().cpuComputePermitsApplication.appliedValue, 6U);
     EXPECT_EQ(after.value().activeRendersApplication.appliedValue, 4U);
     EXPECT_EQ(after.value().cpuComputePermitsApplication.state, ResourceSettingsApplicationState::Applied);
     EXPECT_EQ(after.value().activeRendersApplication.state, ResourceSettingsApplicationState::Applied);
@@ -306,7 +310,7 @@ TEST(RuntimeLocalExportResourcesTest, SavesBothLimitsAtomicallyAndAppliesOnlyAft
             connectLocal(localResources(path), std::make_shared<LocalWorkObservation>(), directory.filePath("cache"));
         const auto saved = runtime->resourceSettingsClient()->saveResourceSettings(choice);
         ASSERT_TRUE(saved.hasValue());
-        EXPECT_EQ(saved.value().cpuComputePermitsApplication.appliedValue, 1U);
+        EXPECT_EQ(saved.value().cpuComputePermitsApplication.appliedValue, 6U);
         EXPECT_EQ(saved.value().activeRendersApplication.appliedValue, 4U);
         EXPECT_EQ(saved.value().activeRendersApplication.state, ResourceSettingsApplicationState::PendingRestart);
         EXPECT_EQ(saved.value().cpuComputePermitsApplication.state, ResourceSettingsApplicationState::PendingRestart);
@@ -485,6 +489,90 @@ TEST(RuntimeLocalExportResourcesTest, CancelTerminalDoesNotReleaseRunningSlotBef
     EXPECT_EQ(work->active, 0);
 }
 
+TEST(RuntimeLocalExportResourcesTest, AutoTwentyFourStillAdmitsOneUnderMemoryPressure)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    MutableLocalMemory memory;
+    memory.availableGiB = 10;
+    auto work = std::make_shared<LocalWorkObservation>();
+    int completed = 0;
+    QObject observer;
+    std::optional<operation::ExportLocalAdmissionObservation> last;
+    operation::ExportSchedulingConfiguration config;
+    config.enforceLocalResourceReserve = true;
+    config.reservedLogicalProcessors = 0;
+    config.localAdmissionObserver = [&](const auto& value) { last = value; };
+    auto resources = std::make_unique<RuntimePreviewResources>(
+        std::make_unique<QSettings>(directory.filePath("runtime.ini"), QSettings::IniFormat),
+        RuntimeResourceLaunchOverrides{},
+        false,
+        32);
+    auto runtime = connectLocal(std::move(resources), work, directory.filePath("cache"), config, &memory);
+    ReleaseLocalWork cleanup(work);
+    auto& exporter = runtime->exportOrchestrator();
+    QObject::connect(
+        &exporter, &operation::ExportOrchestrator::exportCompleted, &observer, [&](const auto&) { ++completed; });
+    for (int i = 0; i < 4; ++i)
+        ASSERT_TRUE(exporter.submitExport(localFile(i)).hasValue());
+    ASSERT_TRUE(awaitLocal([&] {
+        return work->prepared == 4 && last && last->localInFlight == 1 && last->nextClaimBytes != 0 && !last->admitted;
+    }));
+    EXPECT_EQ(last->configuredSlots, 24);
+    EXPECT_EQ(work->started, 1);
+    EXPECT_EQ(work->peak, 1);
+    const auto settings = runtime->resourceSettingsClient()->resourceSettings();
+    ASSERT_TRUE(settings.hasValue());
+    EXPECT_EQ(settings.value().cpuComputePermitsApplication.appliedValue, 30U);
+    EXPECT_EQ(settings.value().activeRendersApplication.appliedValue, 24U);
+    EXPECT_EQ(settings.value().activeRendersApplication.state, ResourceSettingsApplicationState::Applied);
+    work->release.release(4);
+    ASSERT_TRUE(awaitLocal([&] { return completed == 4 && work->active == 0; }));
+    EXPECT_EQ(work->peak, 1);
+}
+
+TEST(RuntimeLocalExportResourcesTest, CancelledWorkerKeepsItsMemoryClaimWithAnotherSlotFree)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    MutableLocalMemory memory;
+    memory.availableGiB = 12;
+    auto work = std::make_shared<LocalWorkObservation>();
+    work->retainAfterCancel = true;
+    RuntimeResourceLaunchOverrides overrides;
+    overrides.activeRenders = ResourceLimitChoice{ResourceLimitMode::Manual, 2};
+    operation::ExportLocalAdmissionObservation last;
+    operation::ExportSchedulingConfiguration config;
+    config.enforceLocalResourceReserve = true;
+    config.reservedLogicalProcessors = 0;
+    config.localAdmissionObserver = [&](const auto& value) { last = value; };
+    auto runtime = connectLocal(localResources(directory.filePath("runtime.ini"), overrides),
+                                work,
+                                directory.filePath("cache"),
+                                config,
+                                &memory);
+    ReleaseLocalWork cleanup(work);
+    auto& exporter = runtime->exportOrchestrator();
+    const auto first = exporter.submitExport(localFile(1));
+    ASSERT_TRUE(first.hasValue());
+    ASSERT_TRUE(awaitLocal([&] { return work->active == 1; }));
+    ASSERT_TRUE(exporter.cancelExport(first.value()));
+    ASSERT_TRUE(exporter.submitExport(localFile(2)).hasValue());
+    ASSERT_TRUE(awaitLocal([&] { return work->prepared == 2 && last.nextClaimBytes != 0; }));
+    EXPECT_EQ(2, last.configuredSlots);
+    EXPECT_EQ(1, last.localInFlight);
+    EXPECT_EQ(1792ULL << 20, last.runningClaimsBytes);
+    EXPECT_EQ(last.runningClaimsBytes, last.nextClaimBytes);
+    EXPECT_FALSE(last.admitted);
+    EXPECT_EQ(1, work->started);
+    work->release.release();
+    ASSERT_TRUE(awaitLocal([&] { return work->started == 2; }));
+    EXPECT_EQ(1, work->peak);
+    work->release.release();
+    ASSERT_TRUE(awaitLocal([&] { return last.localInFlight == 0; }));
+    EXPECT_EQ(0U, last.runningClaimsBytes);
+}
+
 TEST(RuntimeLocalExportResourcesTest, ResourcePressureChangesAdmissionWithoutChangingAppliedOrPendingState)
 {
     QTemporaryDir directory;
@@ -511,29 +599,37 @@ TEST(RuntimeLocalExportResourcesTest, ResourcePressureChangesAdmissionWithoutCha
         &exporter, &operation::ExportOrchestrator::exportCompleted, &observer, [&](const auto&) { ++completed; });
     for (int i = 0; i < 4; ++i)
         ASSERT_TRUE(exporter.submitExport(localFile(i)).hasValue());
-    ASSERT_TRUE(awaitLocal([&] { return last && last->effectiveSlots == 0 && work->prepared == 4; }));
+    ASSERT_TRUE(awaitLocal([&] { return last && work->started == 1 && work->prepared == 4; }));
     EXPECT_FALSE(last->availableMemoryBytes);
-    EXPECT_EQ(work->started, 0);
+    EXPECT_EQ(last->localInFlight, 1);
     memory.availableGiB = 11;
-    ASSERT_TRUE(awaitLocal([&] { return work->active == 1; }));
-    EXPECT_EQ(last->effectiveSlots, 1);
+    ASSERT_TRUE(awaitLocal([&] { return last->availableMemoryBytes == (11ULL << 30); }));
+    EXPECT_EQ(last->localInFlight, 1);
+    EXPECT_EQ(work->started, 1);
     const auto limited = runtime->resourceSettingsClient()->resourceSettings();
     ASSERT_TRUE(limited.hasValue());
     EXPECT_EQ(limited.value().activeRendersApplication.appliedValue, 3U);
     EXPECT_EQ(limited.value().activeRendersApplication.state, ResourceSettingsApplicationState::Applied);
     memory.availableGiB = 9;
     ASSERT_TRUE(exporter.submitExport(localFile(4)).hasValue());
-    ASSERT_TRUE(awaitLocal([&] { return last && last->effectiveSlots == 0 && work->prepared == 5; }));
+    ASSERT_TRUE(awaitLocal([&] { return last->availableMemoryBytes == (9ULL << 30) && work->prepared == 5; }));
+    EXPECT_EQ(last->localInFlight, 1);
     work->release.release(1);
-    ASSERT_TRUE(awaitLocal([&] { return completed == 1; }));
-    EXPECT_EQ(work->started, 1);
+    ASSERT_TRUE(awaitLocal([&] { return completed == 1 && work->started == 2; }));
+    EXPECT_EQ(work->peak, 1);
     memory.availableGiB = 16;
-    work->release.release(10);
+    const int recoveredLimit = std::clamp(QThread::idealThreadCount(), 1, 3);
+    ASSERT_TRUE(
+        awaitLocal([&] { return last->availableMemoryBytes == (16ULL << 30) && work->active == recoveredLimit; }));
+    EXPECT_EQ(last->localInFlight, recoveredLimit);
+    work->release.release(4);
     ASSERT_TRUE(awaitLocal([&] { return completed == 5; }));
-    EXPECT_LE(work->peak, 3);
+    EXPECT_EQ(work->peak, recoveredLimit);
     EXPECT_EQ(exporter.configuredLocalSlotLimit(), 3);
-    EXPECT_EQ(runtime->resourceSettingsClient()->resourceSettings().value().activeRendersApplication.state,
-              ResourceSettingsApplicationState::Applied);
+    const auto recovered = runtime->resourceSettingsClient()->resourceSettings();
+    ASSERT_TRUE(recovered.hasValue());
+    EXPECT_EQ(recovered.value().activeRendersApplication.appliedValue, 3U);
+    EXPECT_EQ(recovered.value().activeRendersApplication.state, ResourceSettingsApplicationState::Applied);
 }
 
 }  // namespace

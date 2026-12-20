@@ -1077,6 +1077,33 @@ TEST(Develop, PreservesBoundedFloat32SpatialChainAcrossPermitsAndDynamicHalo)
     }
 }
 
+TEST(Develop, KeepsSharpeningOnlyResultExactAtRoundingTies)
+{
+    // Masking 없는 Sharpening은 8-bit 입력에서 x.5 경계값을 자주 만들어 작은 변환 오차도 결과를 바꾼다.
+    QImage source(QSize(97, 131), QImage::Format_RGBA8888);
+    for (int row = 0; row < source.height(); ++row)
+    {
+        for (int column = 0; column < source.width(); ++column)
+        {
+            source.setPixelColor(column,
+                                 row,
+                                 QColor((row * 37 + column * 53 + row * column) % 256,
+                                        (row * 97 + column * 11 + 109) % 256,
+                                        (row * 13 + column * 83 + row * row) % 256));
+        }
+    }
+
+    for (const float amount : {0.25F, 0.5F, -0.35F})
+    {
+        types::DevelopParams params;
+        params.sharpeningAmount = amount;
+        params.sharpeningRadius = 1.0F;
+        const DevelopImageResult actual = applyDevelop(source, params);
+        ASSERT_TRUE(actual.hasValue());
+        EXPECT_EQ(referenceFloat32SpatialChainImage(source, params), actual.value()) << "amount=" << amount;
+    }
+}
+
 TEST(Develop, PreservesOptionalFloat32SpatialStagesAcrossPermitCounts)
 {
     const QSize size{13, 131};

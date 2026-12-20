@@ -1,9 +1,11 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 #include <vector>
 
+#include <QFile>
 #include <QSettings>
 #include <QTemporaryDir>
 
@@ -26,10 +28,12 @@ namespace operation = core::orchestration;
 // 목적: 실제 Preview와 File Export를 동일 Runtime pool에 연결
 // 입력: 격리 저장 경로와 선택적인 명시 launch override
 // 출력: worker보다 늦게 pool을 해제하는 실제 consumer graph
-std::unique_ptr<ProductRuntime> sharedRuntime(const QString& path, RuntimeResourceLaunchOverrides overrides = {})
+std::unique_ptr<ProductRuntime> sharedRuntime(const QString& path,
+                                              RuntimeResourceLaunchOverrides overrides = {},
+                                              std::optional<int> logicalProcessors = 8)
 {
     auto resources = std::make_unique<RuntimePreviewResources>(
-        std::make_unique<QSettings>(path, QSettings::IniFormat), overrides, true);
+        std::make_unique<QSettings>(path, QSettings::IniFormat), overrides, true, logicalProcessors);
     auto preview = std::make_unique<operation::FilePreviewPipeline>(path + ".cache", resources->computePermitPool());
     operation::ExportSchedulingConfiguration configuration;
     configuration.localSlotLimit = resources->localExportSlotLimitForStartup();
@@ -74,7 +78,7 @@ TEST(RuntimeSharedComputeTest, ReportsOneSharedCapAndIndependentLocalImageLimit)
     const auto loaded = runtime->resourceSettingsClient()->resourceSettings();
     ASSERT_TRUE(loaded.hasValue());
     const auto& cpu = loaded.value().cpuComputePermitsApplication;
-    EXPECT_EQ(cpu.appliedValue, 1U);
+    EXPECT_EQ(cpu.appliedValue, 6U);
     EXPECT_EQ(cpu.scopes,
               (std::vector<ResourceSettingsScope>{ResourceSettingsScope::DesktopPreview,
                                                   ResourceSettingsScope::LocalExport}));
@@ -100,7 +104,7 @@ TEST(RuntimeSharedComputeTest, ManualSaveAppliesOnlyAfterRestartAndPreservesBoth
     choice.activeRenders = {ResourceLimitMode::Manual, 2U};
     const auto saved = runtime->resourceSettingsClient()->saveResourceSettings(choice);
     ASSERT_TRUE(saved.hasValue());
-    EXPECT_EQ(saved.value().cpuComputePermitsApplication.appliedValue, 1U);
+    EXPECT_EQ(saved.value().cpuComputePermitsApplication.appliedValue, 6U);
     EXPECT_EQ(saved.value().activeRendersApplication.appliedValue, 4U);
     EXPECT_EQ(saved.value().cpuComputePermitsApplication.state, ResourceSettingsApplicationState::PendingRestart);
     runtime.reset();
@@ -151,8 +155,93 @@ TEST(RuntimeSharedComputeTest, InvalidManualDoesNotPartlySaveAndAutoKeepsRemembe
     const auto saved = runtime->resourceSettingsClient()->saveResourceSettings(changed);
     ASSERT_TRUE(saved.hasValue());
     EXPECT_EQ(saved.value().savedChoice, changed);
-    EXPECT_EQ(saved.value().cpuComputePermitsApplication.appliedValue, 1U);
+    EXPECT_EQ(saved.value().cpuComputePermitsApplication.appliedValue, 6U);
     EXPECT_EQ(saved.value().cpuComputePermitsApplication.state, ResourceSettingsApplicationState::Applied);
+}
+
+TEST(RuntimeSharedComputeTest, AutoUsesCapturedLogicalThreadsForBothConsumersWithoutSaving)
+{
+    for (const auto [threads, cpu, images] : {std::tuple{-1, 1U, 1U},
+                                              {0, 1U, 1U},
+                                              {1, 1U, 1U},
+                                              {2, 1U, 1U},
+                                              {4, 3U, 1U},
+                                              {7, 6U, 3U},
+                                              {8, 6U, 4U},
+                                              {16, 14U, 12U},
+                                              {32, 30U, 24U},
+                                              {64, 62U, 24U}})
+    {
+        SCOPED_TRACE(threads);
+        QTemporaryDir directory;
+        ASSERT_TRUE(directory.isValid());
+        const auto path = directory.filePath("runtime.ini");
+        auto runtime = sharedRuntime(path, {}, threads);
+        const auto result = runtime->resourceSettingsClient()->resourceSettings();
+        ASSERT_TRUE(result.hasValue());
+        EXPECT_EQ(result.value().cpuComputePermitsApplication.appliedValue, cpu);
+        EXPECT_EQ(result.value().activeRendersApplication.appliedValue, images);
+        EXPECT_EQ(runtime->exportOrchestrator().configuredLocalSlotLimit(), static_cast<int>(images));
+        EXPECT_EQ(result.value().cpuComputePermitsApplication.recommendedManualValue, cpu);
+        EXPECT_EQ(result.value().activeRendersApplication.recommendedManualValue, images);
+        EXPECT_EQ(result.value().savedChoice, RuntimeResourceSettingsChoice{});
+        EXPECT_EQ(result.value().startupEffectiveChoice, RuntimeResourceSettingsChoice{});
+        EXPECT_EQ(result.value().cpuComputePermitsApplication.scopes.size(), 2U);
+        EXPECT_FALSE(QFile::exists(path));
+    }
+}
+
+TEST(RuntimeSharedComputeTest, AutoAndManualAxesRemainIndependentAndRememberedValuesSurvive)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    RuntimeResourceLaunchOverrides overrides;
+    overrides.cpuComputePermits = ResourceLimitChoice{ResourceLimitMode::Manual, 2};
+    auto runtime = sharedRuntime(directory.filePath("runtime.ini"), overrides, 32);
+    auto choice = runtime->resourceSettingsClient()->resourceSettings().value().savedChoice;
+    choice.cpuComputePermits = {ResourceLimitMode::Auto, std::numeric_limits<std::uint32_t>::max()};
+    choice.activeRenders = {ResourceLimitMode::Auto, std::numeric_limits<std::uint32_t>::max()};
+    const auto saved = runtime->resourceSettingsClient()->saveResourceSettings(choice);
+    ASSERT_TRUE(saved.hasValue());
+    EXPECT_EQ(saved.value().savedChoice, choice);
+    EXPECT_EQ(saved.value().cpuComputePermitsApplication.appliedValue, 2U);
+    EXPECT_EQ(saved.value().activeRendersApplication.appliedValue, 24U);
+    EXPECT_EQ(saved.value().cpuComputePermitsApplication.state, ResourceSettingsApplicationState::Applied);
+    runtime.reset();
+    overrides = {};
+    overrides.activeRenders = ResourceLimitChoice{ResourceLimitMode::Manual, 40};
+    runtime = sharedRuntime(directory.filePath("runtime.ini"), overrides, 8);
+    const auto reopened = runtime->resourceSettingsClient()->resourceSettings();
+    ASSERT_TRUE(reopened.hasValue());
+    EXPECT_EQ(reopened.value().savedChoice, choice);
+    EXPECT_EQ(reopened.value().cpuComputePermitsApplication.appliedValue, 6U);
+    EXPECT_EQ(reopened.value().activeRendersApplication.appliedValue, 40U);
+}
+
+TEST(RuntimeSharedComputeTest, ChangingHostAfterRestartRecomputesAutoWithoutMigratingSettings)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto path = directory.filePath("runtime.ini");
+    auto runtime = sharedRuntime(path, {}, 8);
+    auto choice = runtime->resourceSettingsClient()->resourceSettings().value().savedChoice;
+    choice.cpuComputePermits.rememberedManualValue = 47;
+    choice.activeRenders.rememberedManualValue = 39;
+    ASSERT_TRUE(runtime->resourceSettingsClient()->saveResourceSettings(choice).hasValue());
+    runtime.reset();
+    runtime = sharedRuntime(path, {}, 32);
+    const auto result = runtime->resourceSettingsClient()->resourceSettings();
+    ASSERT_TRUE(result.hasValue());
+    EXPECT_EQ(result.value().savedChoice, choice);
+    EXPECT_EQ(result.value().cpuComputePermitsApplication.appliedValue, 30U);
+    EXPECT_EQ(result.value().activeRendersApplication.appliedValue, 24U);
+    auto equivalent = choice;
+    equivalent.cpuComputePermits = {ResourceLimitMode::Manual, 30};
+    equivalent.activeRenders = {ResourceLimitMode::Manual, 24};
+    const auto saved = runtime->resourceSettingsClient()->saveResourceSettings(equivalent);
+    ASSERT_TRUE(saved.hasValue());
+    EXPECT_EQ(saved.value().cpuComputePermitsApplication.state, ResourceSettingsApplicationState::Applied);
+    EXPECT_EQ(saved.value().activeRendersApplication.state, ResourceSettingsApplicationState::Applied);
 }
 
 }  // namespace

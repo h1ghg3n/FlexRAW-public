@@ -10,7 +10,6 @@
 #include <optional>
 #include <span>
 #include <utility>
-#include <vector>
 
 #include "bounded_float32_neighborhood.h"
 #include "develop_params_validation.h"
@@ -454,81 +453,94 @@ bool applyLinearExposureGain(LinearRgb& pixel, double gain)
     return true;
 }
 
-// 목적: pixel-local light/color stage를 source에서 destination으로 적용
-// 입력: geometry가 같은 non-overlapping source/destination과 검증된 parameter
-// 출력: destination RGB/alpha 갱신 또는 local exposure 수치 오류
-template<bool HasLocalExposure>
-DevelopProcessingResult applyPointLocalDevelop(image::ConstRgba8ImageView source,
-                                               image::MutableRgba8ImageView destination,
-                                               const types::DevelopParams& params,
-                                               [[maybe_unused]] const detail::PreparedLocalExposureField* localExposure)
+// 한 image의 모든 줄과 worker가 공유하는 읽기 전용 point-local 준비 값
+struct PointLocalStage
 {
-    const bool hslActive = params.hsl != types::HslParams{};
+    const types::DevelopParams& params;
+    const detail::PreparedLocalExposureField* localExposure;
+    bool hslActive;
+    std::array<float, SrgbChannelValueCount> redLight;
+    std::array<float, SrgbChannelValueCount> greenLight;
+    std::array<float, SrgbChannelValueCount> blueLight;
+};
+
+// 목적: channel 값별 light 보정 결과를 미리 계산
+// 입력: 검증된 parameter와 optional effective field; 둘 다 반환값보다 오래 유지
+// 출력: 모든 줄에서 공유할 point-local 준비 값
+[[nodiscard]] PointLocalStage preparePointLocalStage(const types::DevelopParams& params,
+                                                     const detail::PreparedLocalExposureField* localExposure)
+{
+    PointLocalStage stage{params, localExposure, params.hsl != types::HslParams{}, {}, {}, {}};
     const float exposureScale = std::exp2(params.exposureEv);
     const WhiteBalanceGains whiteBalanceGains =
         params.whiteBalanceMode == types::WhiteBalanceMode::Custom
             ? calculateWhiteBalanceGains(params.whiteBalanceTemperatureKelvin, params.whiteBalanceTint)
             : WhiteBalanceGains{};
-
-    std::array<float, SrgbChannelValueCount> redLight{};
-    std::array<float, SrgbChannelValueCount> greenLight{};
-    std::array<float, SrgbChannelValueCount> blueLight{};
     for (std::size_t channel = 0; channel < SrgbChannelValueCount; ++channel)
     {
         const std::uint8_t value = static_cast<std::uint8_t>(channel);
-        redLight[channel] = applyLightToLinearChannel(value, whiteBalanceGains.red, exposureScale, params);
-        greenLight[channel] = applyLightToLinearChannel(value, whiteBalanceGains.green, exposureScale, params);
-        blueLight[channel] = applyLightToLinearChannel(value, whiteBalanceGains.blue, exposureScale, params);
+        stage.redLight[channel] = applyLightToLinearChannel(value, whiteBalanceGains.red, exposureScale, params);
+        stage.greenLight[channel] = applyLightToLinearChannel(value, whiteBalanceGains.green, exposureScale, params);
+        stage.blueLight[channel] = applyLightToLinearChannel(value, whiteBalanceGains.blue, exposureScale, params);
     }
-
-    for (std::uint32_t row = 0; row < source.height(); ++row)
-    {
-        const std::span<const std::uint8_t> sourceRow = source.rowBytes(row);
-        std::span<std::uint8_t> destinationRow = destination.rowBytes(row);
-        for (std::uint32_t column = 0; column < source.width(); ++column)
-        {
-            const std::size_t pixelOffset = static_cast<std::size_t>(column) * Rgba8BytesPerPixel;
-            const std::uint8_t* sourcePixel = sourceRow.data() + pixelOffset;
-            std::uint8_t* destinationPixel = destinationRow.data() + pixelOffset;
-            LinearRgb linearPixel{
-                redLight[sourcePixel[0]],
-                greenLight[sourcePixel[1]],
-                blueLight[sourcePixel[2]],
-            };
-            applySaturationToLinearPixel(linearPixel, params.saturation);
-            applyVibranceToLinearPixel(linearPixel, params.vibrance);
-            applyDehazeToLinearPixel(linearPixel, params.dehaze);
-            if constexpr (HasLocalExposure)
-            {
-                const auto gain = detail::calculateLocalExposureGain(*localExposure, column, row);
-                if (gain.hasError() || !applyLinearExposureGain(linearPixel, gain.value()))
-                {
-                    return DevelopProcessingResult::failure({DevelopProcessingErrorCode::NonFiniteLocalExposure});
-                }
-            }
-            destinationPixel[0] = linearToSrgbChannelValue(linearPixel.red);
-            destinationPixel[1] = linearToSrgbChannelValue(linearPixel.green);
-            destinationPixel[2] = linearToSrgbChannelValue(linearPixel.blue);
-            destinationPixel[3] = sourcePixel[3];
-            if (hslActive)
-            {
-                detail::applyHslToSrgbPixel(destinationPixel, params.hsl);
-            }
-        }
-    }
-    return DevelopProcessingResult::success({});
+    return stage;
 }
 
-// 목적: 이미지당 한 번 masked/unmasked point-local 분기 선택
-// 입력: validated view/params와 optional effective field
-// 출력: point-local stage 결과
-DevelopProcessingResult applyPointLocalStage(image::ConstRgba8ImageView source,
-                                             image::MutableRgba8ImageView destination,
-                                             const types::DevelopParams& params,
-                                             const detail::PreparedLocalExposureField* field)
+// 목적: pixel-local light/color stage를 한 줄에 적용
+// 입력: 준비 값, 겹치지 않는 RGBA8 source/destination 줄과 input-local row
+// 출력: destination RGB/alpha를 모두 쓰면 true, local exposure 수치 오류면 false
+template<bool HasLocalExposure>
+[[nodiscard]] bool applyPointLocalToPixels(const PointLocalStage& stage,
+                                           std::span<const std::uint8_t> sourceRow,
+                                           std::uint8_t* destinationRow,
+                                           std::uint32_t row)
 {
-    return field != nullptr ? applyPointLocalDevelop<true>(source, destination, params, field)
-                            : applyPointLocalDevelop<false>(source, destination, params, nullptr);
+    const types::DevelopParams& params = stage.params;
+    const std::uint32_t width = static_cast<std::uint32_t>(sourceRow.size() / Rgba8BytesPerPixel);
+    for (std::uint32_t column = 0; column < width; ++column)
+    {
+        const std::size_t pixelOffset = static_cast<std::size_t>(column) * Rgba8BytesPerPixel;
+        const std::uint8_t* sourcePixel = sourceRow.data() + pixelOffset;
+        std::uint8_t* destinationPixel = destinationRow + pixelOffset;
+        LinearRgb linearPixel{
+            stage.redLight[sourcePixel[0]],
+            stage.greenLight[sourcePixel[1]],
+            stage.blueLight[sourcePixel[2]],
+        };
+        applySaturationToLinearPixel(linearPixel, params.saturation);
+        applyVibranceToLinearPixel(linearPixel, params.vibrance);
+        applyDehazeToLinearPixel(linearPixel, params.dehaze);
+        if constexpr (HasLocalExposure)
+        {
+            const auto gain = detail::calculateLocalExposureGain(*stage.localExposure, column, row);
+            if (gain.hasError() || !applyLinearExposureGain(linearPixel, gain.value()))
+            {
+                return false;
+            }
+        }
+        destinationPixel[0] = linearToSrgbChannelValue(linearPixel.red);
+        destinationPixel[1] = linearToSrgbChannelValue(linearPixel.green);
+        destinationPixel[2] = linearToSrgbChannelValue(linearPixel.blue);
+        destinationPixel[3] = sourcePixel[3];
+        if (stage.hslActive)
+        {
+            detail::applyHslToSrgbPixel(destinationPixel, params.hsl);
+        }
+    }
+    return true;
+}
+
+// 목적: 한 줄에 적용할 masked/unmasked point-local 분기 선택
+// 입력: 준비 값, source view와 row, 겹치지 않는 destination 줄
+// 출력: 줄을 모두 쓰면 true, local exposure 수치 오류면 false
+[[nodiscard]] bool applyPointLocalRow(const PointLocalStage& stage,
+                                      image::ConstRgba8ImageView source,
+                                      std::uint32_t row,
+                                      std::uint8_t* destinationRow)
+{
+    return stage.localExposure != nullptr
+               ? applyPointLocalToPixels<true>(stage, source.rowBytes(row), destinationRow, row)
+               : applyPointLocalToPixels<false>(stage, source.rowBytes(row), destinationRow, row);
 }
 
 // 목적: neutral processing 오류 Result 생성
@@ -622,9 +634,17 @@ DevelopProcessingResult applyDevelopImpl(image::ConstRgba8ImageView source,
         return DevelopProcessingResult::success({});
     }
 
+    const PointLocalStage pointStage = preparePointLocalStage(params, effectiveField);
     if (!detail::hasNeighborhoodAdjustments(params))
     {
-        return applyPointLocalStage(source, destination, params, effectiveField);
+        for (std::uint32_t row = 0; row < source.height(); ++row)
+        {
+            if (!applyPointLocalRow(pointStage, source, row, destination.rowBytes(row).data()))
+            {
+                return makeProcessingFailure(DevelopProcessingErrorCode::NonFiniteLocalExposure);
+            }
+        }
+        return DevelopProcessingResult::success({});
     }
 
     if (source.width() > static_cast<std::uint32_t>(std::numeric_limits<int>::max()) ||
@@ -635,26 +655,10 @@ DevelopProcessingResult applyDevelopImpl(image::ConstRgba8ImageView source,
         return makeProcessingFailure(DevelopProcessingErrorCode::UnsupportedGeometry);
     }
 
-    const std::size_t pointRowStride = static_cast<std::size_t>(source.width()) * Rgba8BytesPerPixel;
-    std::vector<std::uint8_t> pointStorage(pointRowStride * source.height());
-    const std::optional<image::MutableRgba8ImageView> pointDestination =
-        image::MutableRgba8ImageView::create(source.width(), source.height(), pointRowStride, pointStorage);
-    const std::optional<image::ConstRgba8ImageView> neighborhoodSource =
-        image::ConstRgba8ImageView::create(source.width(), source.height(), pointRowStride, pointStorage);
-    if (!pointDestination.has_value() || !neighborhoodSource.has_value())
-    {
-        return makeProcessingFailure(DevelopProcessingErrorCode::UnsupportedGeometry);
-    }
-
-    const auto pointResult = applyPointLocalStage(source, *pointDestination, params, effectiveField);
-    if (pointResult.hasError())
-    {
-        return pointResult;
-    }
-    applyBoundedFloat32Neighborhood(
+    const bool completed = applyBoundedFloat32Neighborhood(
         {
-            .sourcePixels = neighborhoodSource->bytes().data(),
-            .sourceBytesPerLine = static_cast<std::ptrdiff_t>(neighborhoodSource->rowStride()),
+            .sourcePixels = source.bytes().data(),
+            .sourceBytesPerLine = static_cast<std::ptrdiff_t>(source.rowStride()),
             .destinationPixels = destination.bytes().data(),
             .destinationBytesPerLine = static_cast<std::ptrdiff_t>(destination.rowStride()),
             .width = static_cast<int>(source.width()),
@@ -669,8 +673,12 @@ DevelopProcessingResult applyDevelopImpl(image::ConstRgba8ImageView source,
             .sharpeningDetail = params.sharpeningDetail,
             .sharpeningMasking = params.sharpeningMasking,
             .grantedCpuPermits = grantedCpuPermits,
+        },
+        [&pointStage, source](int row, std::uint8_t* destinationRow) {
+            return applyPointLocalRow(pointStage, source, static_cast<std::uint32_t>(row), destinationRow);
         });
-    return DevelopProcessingResult::success({});
+    return completed ? DevelopProcessingResult::success({})
+                     : makeProcessingFailure(DevelopProcessingErrorCode::NonFiniteLocalExposure);
 }
 
 }  // namespace

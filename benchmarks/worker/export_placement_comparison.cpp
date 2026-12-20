@@ -35,7 +35,6 @@
 namespace
 {
 
-constexpr std::uint64_t Mebibyte = 1024ULL * 1024ULL;
 constexpr int DefaultTimeoutMilliseconds = 60 * 60 * 1000;
 
 struct PlacementBenchmarkConfiguration
@@ -106,7 +105,9 @@ public:
                 std::cerr << "unknown";
             }
             std::cerr << ",configured_slots=" << decision.configuredSlots << ",cpu_slots=" << decision.cpuSlots
-                      << ",memory_slots=" << decision.memorySlots << ",effective_slots=" << decision.effectiveSlots
+                      << ",reserve_bytes=" << decision.reserveBytes << ",recovered_bytes=" << decision.recoveredBytes
+                      << ",running_claims_bytes=" << decision.runningClaimsBytes
+                      << ",next_claim_bytes=" << decision.nextClaimBytes << ",admitted=" << decision.admitted
                       << ",local_in_flight=" << decision.localInFlight << '\n';
         }
     }
@@ -145,6 +146,16 @@ public:
         m_runningHighWater = 0;
         m_epoch = std::chrono::steady_clock::now();
         m_measuring = true;
+    }
+
+    // 목적: 계측 중에도 production과 동일한 원본 header 조회 사용
+    // 입력: source — 원본, token — request 취소 상태
+    // 출력: 원본 pixel 수 또는 미확인
+    [[nodiscard]] std::optional<std::uint64_t> readSourcePixels(
+        const flexraw::core::types::FileDescriptor& source,
+        const flexraw::core::types::CancellationToken& token) const override
+    {
+        return m_delegate.readSourcePixels(source, token);
     }
 
     // 목적: 준비된 item의 기존 source/output validation과 develop state 해석 보존
@@ -774,8 +785,6 @@ struct ObservedExport
     scheduling.maximumRemoteDispatchAttempts = 3;
     scheduling.enforceLocalResourceReserve = true;
     scheduling.reservedLogicalProcessors = 4;
-    scheduling.memoryReserveBytes = 10ULL * 1024ULL * Mebibyte;
-    scheduling.memoryClaimPerJobBytes = 1024ULL * Mebibyte;
     LocalAdmissionTrace admissionTrace;
     if (configuration.traceLocalAdmission)
     {
@@ -799,7 +808,7 @@ struct ObservedExport
         pipeline = std::make_unique<flexraw::core::orchestration::FileExportPipeline>(*pathIdentityService);
     }
     flexraw::core::orchestration::ExportOrchestrator orchestrator(
-        std::move(pipeline), std::move(remoteAdapter), systemMemoryProbe.get(), scheduling);
+        std::move(pipeline), std::move(remoteAdapter), systemMemoryProbe.get(), processMemoryProbe.get(), scheduling);
     const flexraw::core::orchestration::ExportPlacementOptions placement = makePlacement(configuration, *source);
 
     for (int index = 1; index <= configuration.warmupCount; ++index)

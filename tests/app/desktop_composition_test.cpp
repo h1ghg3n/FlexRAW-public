@@ -211,15 +211,15 @@ protected:
         QCoreApplication::setApplicationName(oldApplication);
     }
 
-    // 목적: 실제 ApplicationContext를 opt-in/off로 생성하고 공개 목록/Preview 준비 대기
+    // 목적: 실제 ApplicationContext를 기본 on 또는 opt-out으로 생성하고 공개 목록/Preview 준비 대기
     // 입력: Mask capability
     // 출력: 생성과 첫 실제 source frame 완료 여부
     bool openDesktop(bool enabled)
     {
-        const auto options =
-            enabled ? parseDesktopLaunchOptions(
-                          {QStringLiteral("flexraw"), QStringLiteral("--local-mask-review-profile"), profile})
-                    : DesktopLaunchOptions{false, profile};
+        QStringList arguments{QStringLiteral("flexraw"), QStringLiteral("--local-mask-review-profile"), profile};
+        if (!enabled)
+            arguments.append(QStringLiteral("--disable-local-masks"));
+        const auto options = parseDesktopLaunchOptions(arguments);
         context = std::make_unique<ApplicationContext>(options.localMaskEditingAvailable, options.isolatedProfileRoot);
         auto& window = context->mainWindow();
         window.resize(1200, 900);
@@ -406,6 +406,9 @@ TEST_F(DesktopCompositionTest, ReadsManualPreviewCpuFromOwnedIsolatedRuntimeStor
 TEST_F(DesktopCompositionTest, PerformanceSettingsUseActualRuntimeAndApplyAfterRestart)
 {
     using namespace core::client;
+    const int threads = QThread::idealThreadCount();
+    const int startupAutoCpu = threads <= 1 ? 1 : threads - (threads >= 8 ? 2 : 1);
+    const int manualCpu = startupAutoCpu == 3 ? 4 : 3;
     ASSERT_TRUE(openDesktop(false));
     const auto settingsPath = QDir(profile).filePath(QStringLiteral("runtime.ini"));
     const auto inspect = [&](const std::function<void(ui::settings::SettingsDialog&)>& operation) {
@@ -453,35 +456,35 @@ TEST_F(DesktopCompositionTest, PerformanceSettingsUseActualRuntimeAndApplyAfterR
     });
     runtime::RuntimeResourceSettings afterCancel(std::make_unique<QSettings>(settingsPath, QSettings::IniFormat));
     EXPECT_FALSE(afterCancel.resourceSettings().value().savedChoice.cpuComputePermits.rememberedManualValue);
-    inspect([](auto& dialog) {
+    inspect([manualCpu](auto& dialog) {
         for (const auto& prefix : {QStringLiteral("performanceCpu"), QStringLiteral("performanceLocal")})
         {
             auto* mode = dialog.template findChild<QComboBox*>(prefix + QStringLiteral("Mode"));
             auto* number = dialog.template findChild<QLineEdit*>(prefix + QStringLiteral("Manual"));
             ASSERT_TRUE(mode && number);
             mode->setCurrentIndex(mode->findData(static_cast<int>(ResourceLimitMode::Manual)));
-            number->setText(prefix.endsWith(QStringLiteral("Cpu")) ? QStringLiteral("3") : QStringLiteral("2"));
+            number->setText(prefix.endsWith(QStringLiteral("Cpu")) ? QString::number(manualCpu) : QStringLiteral("2"));
         }
         auto* buttons = dialog.template findChild<QDialogButtonBox*>();
         ASSERT_NE(buttons, nullptr);
         buttons->button(QDialogButtonBox::Ok)->click();
         EXPECT_EQ(dialog.result(), QDialog::Accepted);
     });
-    inspect([](auto& dialog) {
+    inspect([startupAutoCpu](auto& dialog) {
         auto* cpu = dialog.template findChild<QLabel*>(QStringLiteral("performanceCpuApplication"));
         ASSERT_NE(cpu, nullptr);
         EXPECT_TRUE(cpu->text().contains(QStringLiteral("Restart required")));
-        EXPECT_TRUE(cpu->text().contains(QStringLiteral("1")));
+        EXPECT_TRUE(cpu->text().contains(QString::number(startupAutoCpu)));
     });
     ASSERT_TRUE(closeDesktop(context->mainWindow()));
     context.reset();
     ASSERT_TRUE(openDesktop(false));
-    inspect([](auto& dialog) {
+    inspect([manualCpu](auto& dialog) {
         auto* cpu = dialog.template findChild<QLabel*>(QStringLiteral("performanceCpuApplication"));
         auto* local = dialog.template findChild<QLabel*>(QStringLiteral("performanceLocalApplication"));
         ASSERT_TRUE(cpu && local);
         EXPECT_FALSE(cpu->text().contains(QStringLiteral("Restart required")));
-        EXPECT_TRUE(cpu->text().contains(QStringLiteral("3")));
+        EXPECT_TRUE(cpu->text().contains(QString::number(manualCpu)));
         EXPECT_TRUE(local->text().contains(QStringLiteral("2")));
     });
     ASSERT_TRUE(closeDesktop(context->mainWindow()));

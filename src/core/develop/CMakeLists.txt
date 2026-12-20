@@ -12,8 +12,6 @@ set_target_properties(flexraw_core_develop_processing PROPERTIES
 target_sources(flexraw_core_develop_processing PRIVATE
     bounded_float32_neighborhood.cpp
     bounded_float32_neighborhood.h
-    bounded_float32_neighborhood_detail.h
-    bounded_float32_noise_reduction.cpp
     develop_params_validation.cpp
     develop_params_validation.h
     develop_processing.cpp
@@ -21,6 +19,8 @@ target_sources(flexraw_core_develop_processing PRIVATE
     develop_processing_detail.h
     hsl_processing.cpp
     hsl_processing.h
+    linear_to_srgb_float_lookup.cpp
+    linear_to_srgb_float_lookup.h
     local_mask_processing.cpp
     local_mask_processing.h
     local_mask_document.cpp
@@ -28,6 +28,8 @@ target_sources(flexraw_core_develop_processing PRIVATE
     local_exposure_field.cpp
     local_exposure_field.h
     local_exposure_field_detail.h
+    neighborhood_row_kernels.cpp
+    neighborhood_row_kernels.h
 )
 
 target_include_directories(flexraw_core_develop_processing PUBLIC

@@ -161,6 +161,11 @@ struct RawSourceGeometry
 // 출력: downstream이 적용할 neutral orientation
 [[nodiscard]] RawOrientation rawOrientationFromSourceFlip(int sourceFlip) noexcept;
 
+// 목적: RAW pixel을 unpack하지 않고 원본 header의 유효 영상 면적 조회
+// 입력: path — native filesystem RAW 경로
+// 출력: 원본 pixel 수 또는 열기 실패·크기 미확인 시 빈 값
+[[nodiscard]] std::optional<std::uint64_t> readRawSourcePixels(const std::filesystem::path& path);
+
 // 목적: RAW 파일을 현재 product와 동일한 As Shot/sRGB 8-bit raster로 decode
 // 입력: path: native filesystem RAW 경로
 // 출력: move-only RGB/RGBA raster와 observation 또는 neutral decode 오류

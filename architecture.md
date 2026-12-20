@@ -38,6 +38,7 @@ Runtime과 concrete dependency를 생성하고 명시적으로 주입합니다.
 | 경로 | 책임 |
 |---|---|
 | `src/app` | Desktop와 MCP Composition Root를 구성합니다. |
+| `src/engine` | 기존 neutral processing target을 묶는 monorepo aggregate와 독립 build entry입니다. |
 | `src/cli` | Qt 없이 portable RAW processing을 호출하는 terminal consumer를 제공합니다. |
 | `src/runtime` | Catalog/Editor authority를 공유하는 Product Runtime owner를 제공합니다. |
 | `src/core/client` | Frontend-neutral command/state/event contract를 제공합니다. |
@@ -135,6 +136,10 @@ User input
 Cancellation은 불필요해진 계산을 줄이고, stale-result validation은 늦게 끝난 이전 결과가 최신 UI를 덮지 못하도록 합니다.
 두 방어를 서로 대체 가능한 것으로 취급하지 않습니다.
 
+Linear/Radial Local Mask와 Local EV는 같은 Editor recipe에 저장하고 aggregate undo/redo로 관리합니다. 저장 geometry와
+화면의 canonical projection을 구분하며, Preview·native Detail·Export가 같은 committed recipe 의미를 사용합니다.
+Desktop과 MCP에서 기본으로 활성화하며 `--disable-local-masks`로 끌 수 있습니다.
+
 Preview frame은 owned BGRA8/sRGB `DisplayFrame`으로 Product Contract를 통과한 뒤 Qt Adapter에서 `QImage` view로 복원합니다.
 Histogram과 clipping은 현재 standard preview 결과와 함께 계산합니다.
 
@@ -143,6 +148,10 @@ Histogram과 clipping은 현재 standard preview 결과와 함께 계산합니�
 Preview와 Export는 lifecycle과 output precision이 다르지만 RAW decode, Develop parameter와 color 의미를 공유합니다. RAW,
 Develop, Color와 PNG encode에는 Qt를 link하지 않는 processing target이 있으며, terminal CLI는 이 경로를 직접 사용합니다.
 Worker가 사용하는 가장 좁은 synchronous seam은 `ResolvedRenderPipeline`입니다.
+
+Bayer의 방향별 색 차이 demosaic과 LibRaw X-Trans 1-pass를 사용합니다. Develop은 노이즈 감소·명료도·샤프닝의
+중간 처리를 줄 단위로 연결하고, sRGB lookup과 point-local 처리를 같은 흐름에서 수행합니다. `src/engine`은 이 기존
+processing target을 묶는 aggregate이며 별도 설치형 package나 Runtime 통합을 뜻하지 않습니다.
 
 ```text
 ResolvedRenderRequest
@@ -177,6 +186,10 @@ disconnect나 timeout은 `Ambiguous` terminal이며 Local에서 자동 재실행
 
 Output은 temporary artifact에 작성한 뒤 성공한 경우에만 final path로 교체합니다. Source/output collision은 OS별 path identity
 service를 사용해 생성 전에 차단합니다.
+
+Local admission은 원본 pixel 수 기반의 예상 memory와 가용 RAM을 사용하며, process RSS에 이미 반영된 사용량의 중복
+차감을 제한적으로 보정합니다. 다음 작업을 늘릴 여유가 없을 때는 한 장씩 진행합니다. 취소 terminal을 보냈더라도 실제
+worker가 반환할 때까지 실행 수와 memory claim을 유지합니다.
 
 ## 9. Worker runtime과 TCP Adapter
 
@@ -228,6 +241,13 @@ Cross-thread callback은 immutable value를 전달하고 owner context로 serial
 살지 않도록 Composition Root의 member order와 destructor wait를 검증합니다.
 
 현재 Preview, Export와 Worker는 각각의 operation lifecycle과 실행 queue를 사용합니다.
+
+Desktop Preview와 Local Export의 geometry·Develop 계산은 Runtime이 소유한 CPU permit pool을 공유합니다. 경합 시
+대략 Preview 25%·Local Export 75%를 배분하고, 다른 쪽에 대기가 없으면 여유를 사용할 수 있습니다. Decode·encode와
+외부 library 전체를 포함하는 process CPU hard cap은 아닙니다. Auto는 Runtime 시작 시 관측한 논리 thread 수로 CPU와
+동시 Local Export 상한을 각각 계산하고 기존 resource snapshot으로 Settings에 전달합니다. GUI는 hardware 식을 계산하지
+않습니다. 이 값은 process 수명 동안 고정하고 설정 저장은 다음 실행에 적용합니다. 작업별 비율 설정·adaptive CPU와
+Worker 공통 authority는 아직 구현하지 않았습니다.
 
 ## 12. Build와 test boundary
 

@@ -18,10 +18,27 @@ namespace
 using namespace core::client;
 using CapacityResult = ClientResult<int, ResourceSettingsError>;
 
+// 목적: 한 resource owner의 모든 Auto·추천 계산에 같은 host 관측값 사용
+// 입력: 명시 host 관측값 또는 현재 OS에서 사용 가능한 logical thread 수
+// 출력: 최소 1로 고정한 process 시작 관측값
+int startupLogicalProcessors(std::optional<int> observed) noexcept
+{
+    return std::max(1, observed ? *observed : QThread::idealThreadCount());
+}
+
+// 목적: 사진별 I/O와 계산을 겹치되 동시에 살아 있는 image 수를 제한
+// 입력: 시작 시 관측한 양의 logical thread 수
+// 출력: 최소 1, 최대 24의 Local Export Auto 상한; memory admission은 별도
+int automaticLocalExportLimit(int logicalProcessors) noexcept
+{
+    // 24는 mixed RAW 69장 측정의 throughput 포화점을 바탕으로 정한 초기 정책입니다.
+    return logicalProcessors <= 4 ? 1 : std::min(24, logicalProcessors - 4);
+}
+
 // 목적: 저장 표현과 현재 int 기반 pool의 실행 범위를 분리
 // 입력: CPU Auto/Manual choice; Auto의 remembered 값은 실행에 사용하지 않음
-// 출력: 전환기 Auto 1 또는 양의 int capacity; silent clamp 없이 typed 오류
-[[nodiscard]] CapacityResult resolvePreviewCapacity(const ResourceLimitChoice& choice)
+// 출력: 시작 관측값 기반 Auto 또는 양의 Manual int capacity; silent clamp 없이 typed 오류
+[[nodiscard]] CapacityResult resolvePreviewCapacity(const ResourceLimitChoice& choice, int logicalProcessors)
 {
     if (!isValidResourceLimitChoice(choice) ||
         (choice.mode == ResourceLimitMode::Manual &&
@@ -30,14 +47,15 @@ using CapacityResult = ClientResult<int, ResourceSettingsError>;
         return CapacityResult::failure(
             {ResourceSettingsErrorCode::InvalidArgument, "Preview CPU Manual limit must fit a positive int."});
     }
-    return CapacityResult::success(
-        choice.mode == ResourceLimitMode::Auto ? 1 : static_cast<int>(*choice.rememberedManualValue));
+    return CapacityResult::success(choice.mode == ResourceLimitMode::Auto
+                                       ? recommendedManualComputeLimit(logicalProcessors)
+                                       : static_cast<int>(*choice.rememberedManualValue));
 }
 
 // 목적: Local active-render 설정의 저장 표현과 실행 가능한 int 상한을 구분
 // 입력: Auto/Manual choice; Auto의 remembered 값은 실행에 사용하지 않음
-// 출력: 전환기 Auto 4 또는 양의 int; silent clamp 없이 typed 오류
-[[nodiscard]] CapacityResult resolveLocalExportLimit(const ResourceLimitChoice& choice)
+// 출력: 시작 관측값 기반 Auto 또는 양의 Manual int; silent clamp 없이 typed 오류
+[[nodiscard]] CapacityResult resolveLocalExportLimit(const ResourceLimitChoice& choice, int logicalProcessors)
 {
     if (!isValidResourceLimitChoice(choice) ||
         (choice.mode == ResourceLimitMode::Manual &&
@@ -46,21 +64,23 @@ using CapacityResult = ClientResult<int, ResourceSettingsError>;
         return CapacityResult::failure(
             {ResourceSettingsErrorCode::InvalidArgument, "Local Export Manual limit must fit a positive int."});
     }
-    return CapacityResult::success(
-        choice.mode == ResourceLimitMode::Auto ? 4 : static_cast<int>(*choice.rememberedManualValue));
+    return CapacityResult::success(choice.mode == ResourceLimitMode::Auto
+                                       ? automaticLocalExportLimit(logicalProcessors)
+                                       : static_cast<int>(*choice.rememberedManualValue));
 }
 
 // 목적: Composition startup에서 실패한 설정을 정상 적용값으로 대체하지 않음
 // 입력: 생성 시 시작 선택을 이미 고정한 설정 owner
 // 출력: 검증된 capacity; bootstrap의 기존 예외 처리 경로로 전달할 오류
-[[nodiscard]] int startupPreviewCapacity(RuntimeResourceSettings& settings)
+[[nodiscard]] int startupPreviewCapacity(RuntimeResourceSettings& settings, int logicalProcessors)
 {
     const auto loaded = settings.resourceSettings();
     if (loaded.hasError() || !loaded.value().startupEffectiveChoice)
     {
         throw std::runtime_error("Desktop Preview resource settings could not be loaded.");
     }
-    const auto capacity = resolvePreviewCapacity(loaded.value().startupEffectiveChoice->cpuComputePermits);
+    const auto capacity =
+        resolvePreviewCapacity(loaded.value().startupEffectiveChoice->cpuComputePermits, logicalProcessors);
     if (capacity.hasError())
     {
         throw std::invalid_argument(capacity.error().technicalMessage);
@@ -82,9 +102,11 @@ int recommendedManualComputeLimit(int availableLogicalProcessors) noexcept
 // 출력: 아직 consumer가 연결되지 않은 Runtime resource owner
 RuntimePreviewResources::RuntimePreviewResources(std::unique_ptr<QSettings> settings,
                                                  RuntimeResourceLaunchOverrides overrides,
-                                                 bool shareLocalExportCompute)
-    : m_settings(std::move(settings), std::move(overrides)),
-      m_computePermitPool(startupPreviewCapacity(m_settings), shareLocalExportCompute),
+                                                 bool shareLocalExportCompute,
+                                                 std::optional<int> availableLogicalProcessors)
+    : m_availableLogicalProcessors(startupLogicalProcessors(availableLogicalProcessors)),
+      m_settings(std::move(settings), std::move(overrides)),
+      m_computePermitPool(startupPreviewCapacity(m_settings, m_availableLogicalProcessors), shareLocalExportCompute),
       m_shareLocalExportCompute(shareLocalExportCompute)
 {}
 
@@ -111,7 +133,8 @@ int RuntimePreviewResources::localExportSlotLimitForStartup()
     {
         throw std::runtime_error("Local Export resource settings could not be loaded.");
     }
-    const auto limit = resolveLocalExportLimit(loaded.value().startupEffectiveChoice->activeRenders);
+    const auto limit =
+        resolveLocalExportLimit(loaded.value().startupEffectiveChoice->activeRenders, m_availableLogicalProcessors);
     if (limit.hasError())
     {
         throw std::invalid_argument(limit.error().technicalMessage);
@@ -152,7 +175,8 @@ RuntimeResourceSettingsResult RuntimePreviewResources::resourceSettings()
         return result;
     }
     auto snapshot = result.value();
-    const auto projected = resolvePreviewCapacity(snapshot.effectiveWithCurrentOverrides.cpuComputePermits);
+    const auto projected =
+        resolvePreviewCapacity(snapshot.effectiveWithCurrentOverrides.cpuComputePermits, m_availableLogicalProcessors);
     if (projected.hasError())
     {
         return RuntimeResourceSettingsResult::failure(projected.error());
@@ -166,7 +190,7 @@ RuntimeResourceSettingsResult RuntimePreviewResources::resourceSettings()
     snapshot.cpuComputePermitsApplication.manualRange = {1,
                                                          static_cast<std::uint32_t>(std::numeric_limits<int>::max())};
     snapshot.cpuComputePermitsApplication.recommendedManualValue =
-        static_cast<std::uint32_t>(recommendedManualComputeLimit(QThread::idealThreadCount()));
+        static_cast<std::uint32_t>(recommendedManualComputeLimit(m_availableLogicalProcessors));
     if (m_shareLocalExportCompute && m_localExportLimit)
         snapshot.cpuComputePermitsApplication.scopes.push_back(ResourceSettingsScope::LocalExport);
     return withLocalExportApplication(std::move(snapshot));
@@ -180,7 +204,8 @@ RuntimeResourceSettingsResult RuntimePreviewResources::withLocalExportApplicatio
 {
     if (m_localExportLimit)
     {
-        const auto projected = resolveLocalExportLimit(snapshot.effectiveWithCurrentOverrides.activeRenders);
+        const auto projected =
+            resolveLocalExportLimit(snapshot.effectiveWithCurrentOverrides.activeRenders, m_availableLogicalProcessors);
         if (projected.hasError())
         {
             return RuntimeResourceSettingsResult::failure(projected.error());
@@ -192,7 +217,8 @@ RuntimeResourceSettingsResult RuntimePreviewResources::withLocalExportApplicatio
                                              {ResourceSettingsScope::LocalExport}};
         snapshot.activeRendersApplication.manualRange = {1,
                                                          static_cast<std::uint32_t>(std::numeric_limits<int>::max())};
-        snapshot.activeRendersApplication.recommendedManualValue = 4;
+        snapshot.activeRendersApplication.recommendedManualValue =
+            static_cast<std::uint32_t>(automaticLocalExportLimit(m_availableLogicalProcessors));
     }
     return RuntimeResourceSettingsResult::success(std::move(snapshot));
 }
@@ -202,14 +228,14 @@ RuntimeResourceSettingsResult RuntimePreviewResources::withLocalExportApplicatio
 // 출력: 저장 실패는 기존 상태 유지, 성공은 갱신된 pending/applied 상태
 RuntimeResourceSettingsResult RuntimePreviewResources::saveResourceSettings(const RuntimeResourceSettingsChoice& choice)
 {
-    const auto capacity = resolvePreviewCapacity(choice.cpuComputePermits);
+    const auto capacity = resolvePreviewCapacity(choice.cpuComputePermits, m_availableLogicalProcessors);
     if (capacity.hasError())
     {
         return RuntimeResourceSettingsResult::failure(capacity.error());
     }
     if (m_localExportLimit)
     {
-        const auto local = resolveLocalExportLimit(choice.activeRenders);
+        const auto local = resolveLocalExportLimit(choice.activeRenders, m_availableLogicalProcessors);
         if (local.hasError())
         {
             return RuntimeResourceSettingsResult::failure(local.error());

@@ -8,6 +8,8 @@ set_target_properties(flexraw_core_raw_processing PROPERTIES
 )
 
 target_sources(flexraw_core_raw_processing PRIVATE
+    bayer_demosaic.cpp
+    bayer_demosaic.h
     raw_rgba8_bridge.cpp
     raw_rgba8_bridge.h
     raw_processing.cpp
@@ -30,6 +32,9 @@ target_link_libraries(flexraw_core_raw_processing PRIVATE
 
 if(MSVC)
     target_compile_options(flexraw_core_raw_processing PRIVATE /utf-8)
+else()
+    # 계산값은 유지하면서 errno와 floating-point trap 보존 때문에 막히는 vector화를 허용한다.
+    set_source_files_properties(bayer_demosaic.cpp PROPERTIES COMPILE_OPTIONS "-fno-math-errno;-fno-trapping-math")
 endif()
 
 if(FLEXRAW_BUILD_DESKTOP OR FLEXRAW_BUILD_WORKER OR FLEXRAW_BUILD_MCP)

@@ -27,6 +27,7 @@ target_sources(flexraw_core_orchestration PRIVATE
     editor_editable_source.cpp
     export_contracts.h
     export_execution_port.h
+    local_export_memory.h
     export_orchestrator.cpp
     export_orchestrator.h
     export_pipeline.cpp
@@ -63,6 +64,7 @@ target_link_libraries(flexraw_core_orchestration
         Qt6::Core
         Qt6::Gui
     PRIVATE
+        flexraw_core_raw_processing
         flexraw_core_preview
         flexraw_core_geometry_qt_adapter
         flexraw_core_util

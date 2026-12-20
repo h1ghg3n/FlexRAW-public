@@ -13,7 +13,7 @@ namespace flexraw::app
 namespace
 {
 
-TEST(DesktopLaunchOptionsTest, DefaultOffAndUnrelatedArgumentsPreserveExistingEntry)
+TEST(DesktopLaunchOptionsTest, DefaultOnAndUnrelatedArgumentsUseSharedProfile)
 {
     for (const auto& arguments : {QStringList{},
                                   QStringList{QStringLiteral("flexraw")},
@@ -23,7 +23,7 @@ TEST(DesktopLaunchOptionsTest, DefaultOffAndUnrelatedArgumentsPreserveExistingEn
                                               QStringLiteral("--local-mask-review-profile-other=ignored")}})
     {
         const auto actual = parseDesktopLaunchOptions(arguments);
-        EXPECT_FALSE(actual.localMaskEditingAvailable);
+        EXPECT_TRUE(actual.localMaskEditingAvailable);
         EXPECT_TRUE(actual.isolatedProfileRoot.isEmpty());
     }
 }
@@ -65,14 +65,44 @@ TEST(DesktopLaunchOptionsTest, MissingEmptyRelativeAndDuplicateProfilesFailBefor
     }
 }
 
-TEST(DesktopLaunchOptionsTest, PositionalSeparatorNeverEnablesReview)
+TEST(DesktopLaunchOptionsTest, PositionalSeparatorIgnoresLaunchOptions)
 {
     const auto actual = parseDesktopLaunchOptions({QStringLiteral("flexraw"),
                                                    QStringLiteral("--"),
                                                    QStringLiteral("--local-mask-review-profile"),
-                                                   QDir::rootPath()});
-    EXPECT_FALSE(actual.localMaskEditingAvailable);
+                                                   QDir::rootPath(),
+                                                   QStringLiteral("--disable-local-masks")});
+    EXPECT_TRUE(actual.localMaskEditingAvailable);
     EXPECT_TRUE(actual.isolatedProfileRoot.isEmpty());
+}
+
+TEST(DesktopLaunchOptionsTest, DisableOptionTurnsMasksOffAloneOrWithReviewProfile)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const QString profile = QDir::cleanPath(directory.filePath(QStringLiteral("review")));
+    const QString disable = QStringLiteral("--disable-local-masks");
+
+    const auto alone = parseDesktopLaunchOptions({QStringLiteral("flexraw"), disable});
+    EXPECT_FALSE(alone.localMaskEditingAvailable);
+    EXPECT_TRUE(alone.isolatedProfileRoot.isEmpty());
+
+    for (const auto& arguments :
+         {QStringList{QStringLiteral("flexraw"), disable, QStringLiteral("--local-mask-review-profile"), profile},
+          QStringList{QStringLiteral("flexraw"), QStringLiteral("--local-mask-review-profile=") + profile, disable}})
+    {
+        const auto actual = parseDesktopLaunchOptions(arguments);
+        EXPECT_FALSE(actual.localMaskEditingAvailable);
+        EXPECT_EQ(actual.isolatedProfileRoot, profile);
+        EXPECT_FALSE(QFileInfo::exists(profile));
+    }
+}
+
+TEST(DesktopLaunchOptionsTest, DuplicateDisableOptionFailsBeforeProductStartup)
+{
+    const QString disable = QStringLiteral("--disable-local-masks");
+    EXPECT_THROW((void)parseDesktopLaunchOptions({QStringLiteral("flexraw"), disable, disable}),
+                 std::invalid_argument);
 }
 
 }  // namespace

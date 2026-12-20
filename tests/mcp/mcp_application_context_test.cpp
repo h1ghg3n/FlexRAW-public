@@ -1,6 +1,9 @@
+#include <algorithm>
+#include <cstdint>
 #include <memory>
 
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -68,6 +71,69 @@ TEST(McpApplicationContextTest, OpensExistingCatalogForHeadlessPhotoClient)
     ASSERT_TRUE(projects.hasValue());
     EXPECT_TRUE(projects.value().empty());
     EXPECT_FALSE(context.editorClient().editorSnapshot().hasSelection);
+}
+
+TEST(McpApplicationContextTest, SavedLocalMasksAreProcessableByDefaultAndFailClosedWhenDisabled)
+{
+    ensureCoreApplication();
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const QString catalogPath = QDir(directory.path()).filePath(QStringLiteral("mask.flexraw-catalog"));
+    const QString sourcePath = QDir(directory.path()).filePath(QStringLiteral("mask-source.jpg"));
+    {
+        QFile source(sourcePath);
+        ASSERT_TRUE(source.open(QIODevice::WriteOnly));
+        ASSERT_EQ(source.write("mcp-mask-source"), 15);
+    }
+
+    core::types::PhotoId photoId;
+    {
+        core::catalog::CatalogDatabaseOpenResult database = core::catalog::CatalogDatabase::open(catalogPath);
+        ASSERT_TRUE(database.hasValue());
+        core::catalog::CatalogPhotoRepository photos(*database.value());
+        const QVector<core::catalog::CatalogEntry> entries{
+            {core::types::FileDescriptor{sourcePath,
+                                         QStringLiteral("jpg"),
+                                         QStringLiteral("mask-source.jpg"),
+                                         core::types::SupportedFileKind::RasterImage},
+             core::types::FileScanStatus::Ready}};
+        ASSERT_TRUE(photos.upsert(entries).hasValue());
+        const core::catalog::CatalogPhotoQueryResult page = photos.queryPage(core::catalog::CatalogPhotoPageRequest{});
+        ASSERT_TRUE(page.hasValue());
+        ASSERT_EQ(page.value().photos.size(), 1);
+        photoId = page.value().photos.front().id;
+
+        const QFileInfo info(sourcePath);
+        QFile source(sourcePath);
+        ASSERT_TRUE(source.open(QIODevice::ReadOnly));
+        const QByteArray sha256 = QCryptographicHash::hash(source.readAll(), QCryptographicHash::Sha256);
+        ASSERT_TRUE(photos
+                        .establishSourceFingerprint(
+                            photoId, {info.size(), info.lastModified().toMSecsSinceEpoch(), sha256})
+                        .hasValue());
+        core::types::DevelopRecipe recipe;
+        core::types::LocalMaskSourceBasis basis{info.size(), info.lastModified().toMSecsSinceEpoch(), {}, 31, 23, 1};
+        basis.sha256.emplace();
+        std::copy_n(reinterpret_cast<const std::uint8_t*>(sha256.constData()), 32, basis.sha256->begin());
+        recipe.localMasks.sourceBasis = basis;
+        core::types::LocalMaskId id;
+        id.bytes.back() = 1;
+        recipe.localMasks.masks.push_back(
+            {id, true, core::types::LinearGradientMask{{0.0, 0.2}, {0.9, 0.8}, false}, 0.5F});
+        core::catalog::CatalogDevelopRepository develop(*database.value());
+        ASSERT_TRUE(develop.saveRecipeState(photoId, recipe, core::types::DevelopRevision{0}).hasValue());
+    }
+
+    for (const bool enabled : {true, false})
+    {
+        McpApplicationContext context(enabled);
+        ASSERT_TRUE(context.openExistingCatalog(catalogPath.toStdString()).hasValue());
+        ASSERT_TRUE(context.editorClient().selectPhoto({{photoId.value}}).hasValue());
+        const core::client::EditorSnapshot snapshot = context.editorClient().editorSnapshot();
+        EXPECT_EQ(snapshot.sourceFixedLocalMasks.masks.size(), 1U);
+        EXPECT_FALSE(snapshot.localMaskMutationAvailable);
+        EXPECT_EQ(snapshot.recipeProcessingError.has_value(), !enabled);
+    }
 }
 
 TEST(McpApplicationContextTest, RefusesMissingCatalogInsteadOfCreatingIt)
@@ -163,7 +229,10 @@ TEST(McpApplicationContextTest, StandaloneProcessIdempotentlyAddsProjectMembersh
     const QString executable = QString::fromUtf8(FLEXRAW_MCP_EXECUTABLE_PATH);
     QProcess process;
     process.setProgram(executable);
-    process.setArguments({QStringLiteral("--catalog"), catalogPath, QStringLiteral("--allow-write")});
+    process.setArguments({QStringLiteral("--catalog"),
+                          catalogPath,
+                          QStringLiteral("--allow-write"),
+                          QStringLiteral("--disable-local-masks")});
     process.start();
     ASSERT_TRUE(process.waitForStarted(5'000));
     const QByteArray addCall =

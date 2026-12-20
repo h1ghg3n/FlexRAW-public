@@ -22,7 +22,8 @@ $ErrorActionPreference = 'Stop'
 function Get-CanonicalPath {
     param([string]$Path)
 
-    return [IO.Path]::GetFullPath($Path)
+    # PowerShell location 기준으로 해석한다. [IO.Path]::GetFullPath는 process 작업 directory를 기준으로 삼는다.
+    return [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path))
 }
 
 # 목적: 선택한 runtime file을 staging의 동일한 상대 위치로 복사

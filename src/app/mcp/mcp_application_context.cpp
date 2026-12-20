@@ -49,14 +49,17 @@ public:
 }  // namespace
 
 // 목적: UI 없는 local MCP용 Catalog resource owner 생성
-// 입력: 없음
+// 입력: localMaskProcessingAvailable: 저장된 Local Mask를 Editor/Export에서 처리할지 여부
 // 출력: 아직 Catalog가 열리지 않은 application context
-McpApplicationContext::McpApplicationContext()
+McpApplicationContext::McpApplicationContext(bool localMaskProcessingAvailable)
     : m_pathIdentityService(platform::createCurrentPathIdentityService()),
       m_productRuntime(std::make_unique<runtime::ProductRuntime>(
           std::make_unique<McpUnavailablePreviewPipeline>(),
           std::make_unique<core::orchestration::ExportOrchestrator>(
-              std::make_unique<core::orchestration::FileExportPipeline>(*m_pathIdentityService)))),
+              std::make_unique<core::orchestration::FileExportPipeline>(*m_pathIdentityService)),
+          core::client::EditorPersistenceMode::ExplicitOnly,
+          nullptr,
+          localMaskProcessingAvailable)),
       m_exportClientAdapter(
           std::make_unique<runtime::ProductExportClientAdapter>(m_productRuntime->exportOrchestrator()))
 {}
