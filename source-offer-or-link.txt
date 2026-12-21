@@ -5,5 +5,3 @@ The complete corresponding source code for this release, including the build scr
 https://github.com/h1ghg3n/FlexRAW-public/tree/v0.5.1
 
 Third-party license and source information is listed in THIRD_PARTY_LICENSES.md and in the package-specific notice files included with the binary release.
-
-This is the prepared source location for the 0.5.1 release. The release tag and binary packages have not been published yet.

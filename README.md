@@ -2,8 +2,7 @@
 
 RAW 사진을 정리하고 보정해서 내보내는 데스크톱 편집기입니다. C++20과 Qt로 만들고 있고, Worker를 이용해서 렌더링을 외부자원을 빌려 할 수 있지만 처리를 내부에서 하게 할수도 있습니다. Windows를 중심으로 개발하고 있으며 0.4.0부터 Linux x64 빌드도 함께 배포합니다.
 
-현재 소스 스냅샷은 **0.5.1 공개 준비본** 기준입니다. 아래 기능 설명은 지금 소스 기준이며, 현재 내려받을 수 있는
-최신 binary는 0.4.0입니다.
+현재 source snapshot과 최신 binary는 **0.5.1**입니다. 아래 기능 설명은 이 버전 기준입니다.
 
 아직 개발 중인 프로그램이라 시중의 완성된 도구를 대신하지는 못합니다. 지금 할 수 있는 일과 못 하는 일은
 아래에 정리해 두었습니다.
@@ -16,13 +15,13 @@ RAW 사진을 정리하고 보정해서 내보내는 데스크톱 편집기입�
 
 ## 다운로드
 
-최신 버전은 [FlexRAW 0.4.0 Release](https://github.com/h1ghg3n/FlexRAW-public/releases/tag/v0.4.0)에서 받을 수 있습니다.
+최신 버전은 [FlexRAW 0.5.1 Release](https://github.com/h1ghg3n/FlexRAW-public/releases/tag/v0.5.1)에서 받을 수 있습니다.
 
 | 파일 | 내용 |
 |---|---|
-| `Flexraw-0.4.0-windows-x64.zip` | Windows 데스크톱 앱. 압축을 풀고 `flexraw.exe`를 실행합니다. |
-| `Flexraw-0.4.0-linux-x64-desktop.tar.gz` | Linux 데스크톱 앱. X11(또는 XWayland) 환경, glibc 2.38 이상(Ubuntu 24.04, Debian 13 등)이 필요합니다. 실행이 안 되면 `libxcb-cursor0`, `libxkbcommon-x11-0` 설치 여부를 확인해 주세요. |
-| `Flexraw-0.4.0-linux-x64-worker.tar.gz` | 다른 컴퓨터의 내보내기 작업을 대신 처리하는 Render Worker입니다. |
+| `Flexraw-0.5.1-windows-x64.zip` | Windows 데스크톱 앱. 압축을 풀고 `flexraw.exe`를 실행합니다. |
+| `Flexraw-0.5.1-linux-x64-desktop.tar.gz` | Linux 데스크톱 앱. X11(또는 XWayland) 환경, glibc 2.38 이상(Ubuntu 24.04, Debian 13 등)이 필요합니다. 실행이 안 되면 `libxcb-cursor0`, `libxkbcommon-x11-0` 설치 여부를 확인해 주세요. |
+| `Flexraw-0.5.1-linux-x64-worker.tar.gz` | 다른 컴퓨터의 내보내기 작업을 대신 처리하는 Render Worker입니다. |
 
 각 파일 옆의 `.sha256`으로 내려받은 파일을 확인할 수 있습니다. 설치 프로그램과 코드 서명은 아직 없습니다.
 
