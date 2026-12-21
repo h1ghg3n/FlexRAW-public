@@ -3,6 +3,10 @@
 이 문서는 공개 source snapshot의 실제 구성과 주요 runtime 흐름을 설명합니다. 미래 목표와 현재 구현을 구분하며, directory
 이름만 존재하는 기능을 구현된 capability로 간주하지 않습니다.
 
+현재 기준은 2026-12-21 공개한 `0.5.1`입니다. 배포 source는 `v0.5.1` tag의 `140b74a`에 고정하며,
+[Release](https://github.com/h1ghg3n/FlexRAW-public/releases/tag/v0.5.1)에 Windows x64 Desktop과 Linux x64 Desktop·Worker를
+제공합니다. 아래의 Qt-based Product Runtime과 별도 Worker Runtime 구성이 이 버전의 실제 경계입니다.
+
 ## 1. 전체 구성
 
 FlexRAW는 하나의 범용 framework를 먼저 만든 뒤 기능을 끼워 넣는 방식이 아니라, 실제 product workflow를 vertical slice로
@@ -191,6 +195,10 @@ Local admission은 원본 pixel 수 기반의 예상 memory와 가용 RAM을 사
 차감을 제한적으로 보정합니다. 다음 작업을 늘릴 여유가 없을 때는 한 장씩 진행합니다. 취소 terminal을 보냈더라도 실제
 worker가 반환할 때까지 실행 수와 memory claim을 유지합니다.
 
+크기 조회는 별도 header worker에서 제한된 범위만 미리 수행하며, 조회 실패는 미확인 크기의 claim으로 처리합니다.
+실행 Queue·전체 process memory reservation과 Preview/Worker의 공통 memory ledger는 별개이며,
+현재 admission 구현은 [`local_export_memory.h`](src/core/orchestration/local_export_memory.h)를 따릅니다.
+
 ## 9. Worker runtime과 TCP Adapter
 
 `src/worker` 전체를 Server Adapter로 취급하지 않습니다.
@@ -258,6 +266,7 @@ Worker 공통 authority는 아직 구현하지 않았습니다.
 - Windows Worker-only Release
 - Windows terminal CLI와 portable processing
 - Windows frontend-neutral Product Contract
+- Linux x64 Desktop (static Qt, X11/xcb)와 Worker Release
 - WSL x64 frontend-neutral Product Contract와 portable processing
 - Linux ARM64 frontend-neutral Product Contract와 portable processing
 

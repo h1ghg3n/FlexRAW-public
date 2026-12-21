@@ -1,9 +1,10 @@
 # FlexRAW 변경 내역
 
-## 0.5.1 (공개 준비)
+## 0.5.1
 
-현재 source snapshot의 공개 준비 범위입니다. 아직 0.5.1 tag·binary·GitHub Release를 게시하지 않았습니다.
-공개하지 않은 0.5.0 변경도 이 버전에 포함합니다. 현재 배포 중인 binary는 0.4.0입니다.
+2026-12-21에 `v0.5.1` tag와 Windows x64 Desktop, Linux x64 Desktop·Worker package 및 SHA-256 checksum을
+[GitHub Release](https://github.com/h1ghg3n/FlexRAW-public/releases/tag/v0.5.1)에 게시했습니다.
+공개하지 않은 0.5.0 변경도 이 버전에 포함합니다.
 
 ### 주요 변경
 
@@ -25,7 +26,7 @@
 - Preview cache 형식 변경으로 기존 cache는 처음 열 때 다시 만듭니다.
 - CPU 공유 상한과 동시 Export의 Manual 값은 유지합니다. Auto를 사용 중이면 다음 실행부터 계산된 새 상한이 적용되어
   기존 CPU 1개·4장보다 부하와 memory 사용량이 늘 수 있습니다. 별도 Worker 통합이나 새 작업별 비율 설정은 포함하지 않습니다.
-- 이번 변경은 source 공개 준비이며, 최종 배포 package와 tag는 release 검증 후 별도로 게시합니다.
+- 배포 package에는 license, source 제공 안내와 artifact manifest가 포함됩니다.
 
 ## 0.4.0
 
