@@ -25,11 +25,12 @@ class RuntimePreviewResources final : public core::client::IRuntimeResourceSetti
 {
 public:
     // 목적: 시작 설정을 검증하고 기존 Preview 계산 pool과 저장소를 함께 소유
-    // 입력: 전용 QSettings ownership과 저장하지 않는 launch override
-    // 출력: Auto=1 또는 지원되는 Manual capacity; 읽기/실행 범위 오류는 startup 예외
+    // 입력: 설정 ownership, launch override, shared 연결과 optional host logical thread 관측값
+    // 출력: 시작 시 logical thread 관측으로 계산한 Auto 또는 지원되는 Manual capacity; 오류는 startup 예외
     explicit RuntimePreviewResources(std::unique_ptr<QSettings> settings,
                                      core::client::RuntimeResourceLaunchOverrides overrides = {},
-                                     bool shareLocalExportCompute = false);
+                                     bool shareLocalExportCompute = false,
+                                     std::optional<int> availableLogicalProcessors = std::nullopt);
 
     // 목적: Preview consumer 종료 뒤 pool과 설정 저장소 정리
     // 입력: 없음
@@ -43,7 +44,7 @@ public:
 
     // 목적: Local consumer를 구성하는 Composition이 시작 active-render 상한을 해석
     // 입력: 없음
-    // 출력: 전환기 Auto 4 또는 지원되는 Manual 상한; 미지원 시작값은 예외
+    // 출력: 시작 시 계산한 Auto 또는 지원되는 Manual 상한; 미지원 시작값은 예외
     [[nodiscard]] int localExportSlotLimitForStartup();
 
     // 목적: 저장 의도와 실제 연결된 Preview/Local 상한 및 재시작 필요 상태 구분
@@ -76,6 +77,7 @@ private:
     [[nodiscard]] core::client::RuntimeResourceSettingsResult withLocalExportApplication(
         core::client::RuntimeResourceSettingsSnapshot snapshot) const;
 
+    const int m_availableLogicalProcessors;
     RuntimeResourceSettings m_settings;
     core::orchestration::ComputePermitPool m_computePermitPool;
     bool m_consumerConnected{false};

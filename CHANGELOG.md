@@ -1,5 +1,32 @@
 # FlexRAW 변경 내역
 
+## 0.5.1 (공개 준비)
+
+현재 source snapshot의 공개 준비 범위입니다. 아직 0.5.1 tag·binary·GitHub Release를 게시하지 않았습니다.
+공개하지 않은 0.5.0 변경도 이 버전에 포함합니다. 현재 배포 중인 binary는 0.4.0입니다.
+
+### 주요 변경
+
+- Linear/Radial Local Mask와 Local EV를 Desktop과 MCP에서 기본으로 켰습니다. `--disable-local-masks`로 끌 수 있습니다.
+- Bayer RAW의 demosaic을 방향별 색 차이 방식으로 바꾸고, X-Trans는 LibRaw 1-pass를 사용하도록 변경했습니다.
+- 노이즈 감소·명료도·샤프닝을 줄 단위로 이어 처리하고 sRGB 변환에 lookup을 사용해 Develop의 반복 계산과 buffer 사용을 줄였습니다.
+- 남은 memory가 적거나 CPU thread 수가 적을 때 Local Export가 계속 대기하던 문제를 수정했습니다. 자원 상태를 읽지 못해도
+  최소 한 장씩 시작합니다.
+- 원본 pixel 수에 따른 memory 예상량과 제한된 RSS 보정을 적용했습니다. 이미 사용한 RAM을 가용량에서 중복 차감하지 않도록
+  보완하며, 실제 worker가 반환하기 전에는 취소된 작업의 memory claim과 실행 상한을 해제하지 않습니다.
+- CPU Auto와 동시 Local Export Auto를 PC의 논리 thread 수로 계산하도록 바꿨습니다. 기존 25:75 공유 배분과 Manual 값은
+  유지하며, 실제 동시 장수에는 memory 판단을 추가로 적용합니다.
+- Performance 설정의 Auto·memory·재시작 적용 안내와 좁은 Drawer에서의 Preset 표시를 보완했습니다.
+- Linux x64 Release build에서 개발 환경의 build 경로가 남지 않도록 보완했습니다.
+
+### Upgrade할 때 알아 둘 점
+
+- Demosaic이 바뀌어 같은 RAW와 보정값도 0.4.0과 출력 pixel이 달라질 수 있습니다. 기존 결과를 유지해야 하면 보관해 주세요.
+- Preview cache 형식 변경으로 기존 cache는 처음 열 때 다시 만듭니다.
+- CPU 공유 상한과 동시 Export의 Manual 값은 유지합니다. Auto를 사용 중이면 다음 실행부터 계산된 새 상한이 적용되어
+  기존 CPU 1개·4장보다 부하와 memory 사용량이 늘 수 있습니다. 별도 Worker 통합이나 새 작업별 비율 설정은 포함하지 않습니다.
+- 이번 변경은 source 공개 준비이며, 최종 배포 package와 tag는 release 검증 후 별도로 게시합니다.
+
 ## 0.4.0
 
 ### 제품 기능

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
+#include <functional>
 
 namespace flexraw::core::develop
 {
@@ -32,9 +34,16 @@ struct Float32NeighborhoodParameters
 // 출력: 현재 internal stripe decomposition의 task 수
 [[nodiscard]] int boundedFloat32NeighborhoodTaskCount(int imageHeight);
 
-// 목적: RGBA8 경계 사이의 NR→Clarity→Sharpening 계산을 bounded Float32 stripe로 실행
-// 입력: view — 분리된 source/destination RGBA8 view, params — 보정 강도와 허가된 CPU permit 수
-// 출력: 모든 stripe가 join된 destination RGB와 보존된 alpha
-void applyBoundedFloat32Neighborhood(const Rgba8NeighborhoodView& view, const Float32NeighborhoodParameters& params);
+// source 한 줄의 point-local 결과를 빈틈 없는 RGBA8 줄에 쓴다. 여러 worker가 동시에 부르고 같은 줄을 다시 요청할 수
+// 있다.
+using Rgba8RowPreparer = std::function<bool(int row, std::uint8_t* destinationRow)>;
+
+// 목적: point-local→NR→Clarity→Sharpening을 한 줄씩 이어 처리하고 stripe 단위로 worker에 배분
+// 입력: view — 분리된 source/destination RGBA8 view, params — 보정 강도와 허가된 CPU permit 수,
+//       prepareRow — NR/Clarity/Sharpening의 입력 줄을 만드는 함수
+// 출력: 모든 줄을 쓰면 true, prepareRow가 실패하면 false; alpha는 source 값을 보존
+[[nodiscard]] bool applyBoundedFloat32Neighborhood(const Rgba8NeighborhoodView& view,
+                                                   const Float32NeighborhoodParameters& params,
+                                                   const Rgba8RowPreparer& prepareRow);
 
 }  // namespace flexraw::core::develop

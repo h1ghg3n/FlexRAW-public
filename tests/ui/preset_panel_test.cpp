@@ -47,6 +47,22 @@ TEST(PresetPanelTest, StartsCollapsedAndTogglesContentLikeAdjustmentSections)
     EXPECT_TRUE(content->isHidden());
 }
 
+TEST(PresetPanelTest, CommandButtonsKeepFullLabelWidthAtMinimumDrawerWidth)
+{
+    PresetPanel panel;
+    panel.findChild<QToolButton*>(QStringLiteral("presetSectionToggleButton"))->click();
+    panel.resize(200, panel.sizeHint().height());
+    panel.show();
+    for (const char* name : {"saveCurrentPresetButton", "applyPresetButton", "removePresetButton"})
+    {
+        auto* button = panel.findChild<QPushButton*>(QString::fromLatin1(name));
+        ASSERT_NE(nullptr, button) << name;
+        const int labelWidth = button->fontMetrics().horizontalAdvance(button->text());
+        EXPECT_GE(button->width(), labelWidth) << name;
+        EXPECT_GE(button->width(), button->minimumSizeHint().width()) << name;
+    }
+}
+
 TEST(PresetPanelTest, EnablesCommandsFromCatalogEditorDraftAndSelection)
 {
     PresetPanel panel;

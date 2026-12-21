@@ -16,6 +16,7 @@
 
 namespace flexraw::platform
 {
+class IProcessMemoryProbe;
 class ISystemMemoryProbe;
 }
 
@@ -25,11 +26,17 @@ class ComputePermitPool;
 
 struct ExportLocalAdmissionObservation
 {
+    std::optional<std::uint64_t> totalMemoryBytes;
     std::optional<std::uint64_t> availableMemoryBytes;
+    std::optional<std::uint64_t> baselineResidentBytes;
+    std::optional<std::uint64_t> residentBytes;
     int configuredSlots{0};
     int cpuSlots{-1};
-    int memorySlots{-1};
-    int effectiveSlots{0};
+    std::uint64_t reserveBytes{0};
+    std::uint64_t recoveredBytes{0};
+    std::uint64_t runningClaimsBytes{0};
+    std::uint64_t nextClaimBytes{0};
+    bool admitted{false};
     int localInFlight{0};
 };
 
@@ -40,8 +47,6 @@ struct ExportSchedulingConfiguration
     int maximumRemoteDispatchAttempts{3};
     bool enforceLocalResourceReserve{false};
     int reservedLogicalProcessors{4};
-    std::uint64_t memoryReserveBytes{10ULL * 1024ULL * 1024ULL * 1024ULL};
-    std::uint64_t memoryClaimPerJobBytes{1024ULL * 1024ULL * 1024ULL};
     std::chrono::milliseconds serverBusyCooldown{2000};
     std::chrono::milliseconds resourceBusyCooldown{3000};
     std::chrono::milliseconds connectionFailedCooldown{5000};
@@ -60,12 +65,22 @@ public:
                                 int maximumConcurrentJobs = 0,
                                 QObject* parent = nullptr);
 
+    // 목적: process probe가 없는 기존 호출 경로에 RSS 보정 없이 동일한 정책 적용
+    // 입력: pipeline과 Remote port, system probe, scheduling 설정, Qt parent
+    // 출력: process probe를 생략한 ExportOrchestrator 객체
+    ExportOrchestrator(std::unique_ptr<IExportPipeline> pipeline,
+                       std::unique_ptr<IRemoteExportExecutionPort> remotePort,
+                       const platform::ISystemMemoryProbe* memoryProbe,
+                       ExportSchedulingConfiguration configuration,
+                       QObject* parent = nullptr);
+
     // 목적: Local/Remote execution port와 resource-aware scheduling policy 조립
-    // 입력: pipeline/remotePort/memoryProbe: injected dependency, configuration: slot/retry/reserve 정책
+    // 입력: pipeline과 Remote port, system/process probe, scheduling 설정, Qt parent
     // 출력: LocalOnly/RemoteOnly/Auto 실행이 가능한 ExportOrchestrator 객체
     ExportOrchestrator(std::unique_ptr<IExportPipeline> pipeline,
                        std::unique_ptr<IRemoteExportExecutionPort> remotePort,
                        const platform::ISystemMemoryProbe* memoryProbe,
+                       const platform::IProcessMemoryProbe* processMemoryProbe,
                        ExportSchedulingConfiguration configuration,
                        QObject* parent = nullptr);
 
@@ -165,6 +180,8 @@ private:
         PreparedExportItem item;
         JobState state{JobState::Queued};
         std::optional<JobOwner> owner;
+        bool headerPending{false};
+        std::optional<std::uint64_t> localClaimBytes;
         int localAttempts{0};
         int remoteAttempts{0};
         int dispatchRejections{0};
@@ -193,10 +210,15 @@ private:
     // 출력: candidate JobId 또는 없음
     [[nodiscard]] std::optional<ExportJobId> findRemoteCandidate(std::chrono::steady_clock::time_point now) const;
 
-    // 목적: stable enqueue order에서 현재 Local slot을 받을 oldest job 탐색
+    // 목적: enqueue 순서로 Local 후보의 header를 준비하고 첫 후보 선택
     // 입력: 없음
     // 출력: candidate JobId 또는 없음
-    [[nodiscard]] std::optional<ExportJobId> findLocalCandidate() const;
+    [[nodiscard]] std::optional<ExportJobId> findLocalCandidate();
+
+    // 목적: Local 후보의 원본 header 조회를 한 번만 예약
+    // 입력: jobId — enqueue 순서의 후보, token — request 취소 상태
+    // 출력: background 조회 완료 시 owner thread에서 claim 확정과 pump 재개
+    void prepareLocalClaim(ExportJobId jobId, types::CancellationToken token);
 
     // 목적: Queued item 하나를 Local owner에게 제출
     // 입력: jobId: claim할 pending job
@@ -253,15 +275,15 @@ private:
     // 출력: queued/running/cancel cleanup item이 하나라도 있으면 true
     [[nodiscard]] bool hasJobs(types::RequestId requestId) const;
 
-    // 목적: 현재 host resource reserve를 반영한 Local hard ceiling 계산
-    // 입력: 없음
-    // 출력: 새 Local item을 포함해 허용할 total Local in-flight 수
-    [[nodiscard]] int availableLocalSlotLimit() const;
+    // 목적: 다음 Local 후보의 claim과 현재 host resource로 시작 여부 판정
+    // 입력: candidate — 가장 오래된 후보 또는 없음
+    // 출력: 시작 가능 여부와 observer용 판정 시점 snapshot
+    [[nodiscard]] ExportLocalAdmissionObservation localAdmission(std::optional<ExportJobId> candidate) const;
 
     // 목적: cooldown/resource wait 중인 pending item을 위한 non-blocking wakeup 예약
-    // 입력: 없음
+    // 입력: resourceBlocked — 준비된 Local 후보의 시작이 제한됐는지 여부
     // 출력: earliest cooldown 또는 resource 재확인 timer 설정
-    void scheduleWakeups();
+    void scheduleWakeups(bool resourceBlocked);
 
     // 목적: request와 lifetime metric의 동일 counter를 함께 증가
     // 입력: requestId: aggregate identity, member: 증가할 metric field, amount: 증가량
@@ -273,7 +295,10 @@ private:
     std::unique_ptr<IExportPipeline> m_pipeline;
     std::unique_ptr<IRemoteExportExecutionPort> m_remotePort;
     const platform::ISystemMemoryProbe* m_memoryProbe{nullptr};
+    const platform::IProcessMemoryProbe* m_processMemoryProbe{nullptr};
     ExportSchedulingConfiguration m_configuration;
+    const int m_headerLookAhead;
+    QThreadPool m_headerPool;
     QThreadPool m_preparationPool;
     QThreadPool m_localPool;
     QThreadPool m_remotePool;
@@ -286,6 +311,9 @@ private:
     std::optional<ExportJobId> m_remoteDispatchJobId;
     types::RequestId m_nextRequestId{1};
     ExportJobId m_nextJobId{1};
+    int m_headerReadsInFlight{0};
+    std::optional<std::uint64_t> m_baselineResident;
+    std::uint64_t m_runningClaimsBytes{0};
     int m_localInFlight{0};
     int m_remoteInFlight{0};
     bool m_acceptingRequests{true};

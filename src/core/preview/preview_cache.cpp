@@ -19,7 +19,7 @@
 namespace flexraw::core::preview {
 namespace {
 
-constexpr int CacheFormatVersion = 8;
+constexpr int CacheFormatVersion = 9;
 
 struct CacheEntryPaths {
     QString imagePath;

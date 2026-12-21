@@ -2,6 +2,7 @@
 #include <atomic>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -376,6 +377,29 @@ TEST(ExportOrchestratorTest, RejectsDuplicateItemListOutputsBeforeQueueing)
     ASSERT_TRUE(submitted.hasError());
     EXPECT_EQ(types::ErrorCode::Conflict, submitted.error().code);
     EXPECT_EQ(0, pipelineProbe->callCount.load(std::memory_order_relaxed));
+}
+
+TEST(FileExportPipelineTest, HeaderReportsSourceAreaAndTreatsCancellationOrOpenFailureAsUnknown)
+{
+    (void)test::application();
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto path = directory.filePath(QStringLiteral("source.png"));
+    ASSERT_TRUE(writeRasterSource(path));
+    FileExportPipeline pipeline(::flexraw::test::testPathIdentityService());
+    types::CancellationSource cancellation;
+    const auto read = [&](const types::FileDescriptor& source) {
+        return std::async(std::launch::async, [&] { return pipeline.readSourcePixels(source, cancellation.token()); })
+            .get();
+    };
+    const auto raster = std::get<ExportFileRequest>(makeFileRequest(path)).source;
+    EXPECT_EQ(4U, read(raster));
+    auto missing = raster;
+    missing.path = directory.filePath(QStringLiteral("missing.arw"));
+    missing.kind = types::SupportedFileKind::Raw;
+    EXPECT_FALSE(read(missing));
+    cancellation.requestCancellation();
+    EXPECT_FALSE(read(raster));
 }
 
 TEST(FileExportPipelineTest, UsesDefaultDevelopForUnregisteredFolderSelectionWhenAllowed)

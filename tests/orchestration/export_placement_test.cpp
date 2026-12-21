@@ -5,6 +5,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -17,6 +18,7 @@
 #include <gtest/gtest.h>
 
 #include "export_orchestrator.h"
+#include "process_memory_probe.h"
 #include "system_memory_probe.h"
 #include "test_application.h"
 
@@ -130,6 +132,17 @@ public:
     explicit ScriptedExportPipeline(const int itemCount, const LocalBehavior behavior = LocalBehavior::Succeed)
         : m_itemCount(itemCount), m_behavior(behavior)
     {}
+
+    std::function<std::optional<std::uint64_t>(const types::FileDescriptor&, const types::CancellationToken&)> header;
+
+    // 목적: 실제 I/O 없이 지연·실패와 서로 다른 원본 면적 재현
+    // 입력: source — 준비된 원본, token — request 취소 상태
+    // 출력: test에 지정한 원본 pixel 수 또는 미확인
+    [[nodiscard]] std::optional<std::uint64_t> readSourcePixels(const types::FileDescriptor& source,
+                                                                const types::CancellationToken& token) const override
+    {
+        return header ? header(source, token) : std::nullopt;
+    }
 
     // 목적: filesystem 접근 없이 immutable item corpus 생성
     // 입력: request: 사용하지 않음, cancellationToken: preparation 취소 확인
@@ -505,29 +518,34 @@ class MutableSystemMemoryProbe final : public platform::ISystemMemoryProbe
 {
 public:
     // 목적: test가 변경할 수 있는 available memory snapshot 생성
-    // 입력: availableBytes: 초기 available physical memory
+    // 입력: availableBytes: 초기 available physical memory 또는 probe 실패 시 nullopt
     // 출력: deterministic memory probe
-    explicit MutableSystemMemoryProbe(const std::uint64_t availableBytes) : m_availableBytes(availableBytes) {}
+    explicit MutableSystemMemoryProbe(const std::optional<std::uint64_t> availableBytes)
+        : m_availableBytes(availableBytes)
+    {}
 
     // 목적: 현재 configured memory snapshot 반환
     // 입력: 없음
-    // 출력: 64 GiB total과 atomic available 값
+    // 출력: 64 GiB total과 available 값 또는 nullopt
     [[nodiscard]] std::optional<platform::SystemMemorySnapshot> snapshot() const override
     {
-        return platform::SystemMemorySnapshot{64ULL * 1024 * 1024 * 1024,
-                                              m_availableBytes.load(std::memory_order_relaxed)};
+        if (!m_availableBytes.has_value())
+        {
+            return std::nullopt;
+        }
+        return platform::SystemMemorySnapshot{64ULL * 1024 * 1024 * 1024, *m_availableBytes};
     }
 
     // 목적: 다음 scheduler resource 재평가에 사용할 available memory 변경
     // 입력: availableBytes: 새 byte 값
-    // 출력: atomic snapshot 갱신
+    // 출력: scheduler thread에서 snapshot 갱신
     void setAvailableBytes(const std::uint64_t availableBytes)
     {
-        m_availableBytes.store(availableBytes, std::memory_order_relaxed);
+        m_availableBytes = availableBytes;
     }
 
 private:
-    std::atomic_uint64_t m_availableBytes{0};
+    std::optional<std::uint64_t> m_availableBytes;
 };
 
 TEST(ExportPlacementTest, LocalOnlyNeverCallsRemote)
@@ -558,7 +576,13 @@ TEST(ExportPlacementTest, RemoteOnlyNeverFallsBackToLocal)
     ScriptedExportPipeline* const local = pipeline.get();
     auto remotePort = std::make_unique<ScriptedRemotePort>(std::vector<RemoteStep>(2));
     ScriptedRemotePort* const remote = remotePort.get();
-    ExportOrchestrator orchestrator(std::move(pipeline), std::move(remotePort), nullptr, makeConfiguration());
+    auto configuration = makeConfiguration();
+    configuration.enforceLocalResourceReserve = true;
+    pipeline->header = [](const auto&, const auto&) {
+        ADD_FAILURE() << "RemoteOnly must not read Local headers";
+        return std::nullopt;
+    };
+    ExportOrchestrator orchestrator(std::move(pipeline), std::move(remotePort), nullptr, configuration);
     ExportObservation observation;
     observe(orchestrator, observation);
 
@@ -850,41 +874,340 @@ TEST(ExportPlacementTest, LocalQueueKeepsStableOrderAndSlotLimit)
               local->startOrder());
 }
 
-TEST(ExportPlacementTest, LocalResourceReserveDefersInsteadOfOvercommitting)
+constexpr std::uint64_t GiB = 1024ULL * 1024 * 1024;
+
+class LocalResidentProbe final : public platform::IProcessMemoryProbe
 {
-    (void)test::application();
-    constexpr std::uint64_t GiB = 1024ULL * 1024 * 1024;
-    MutableSystemMemoryProbe memoryProbe(10 * GiB);
-    ExportSchedulingConfiguration configuration = makeConfiguration(4, 1);
+public:
+    std::optional<std::uint64_t> resident;
+
+    // 목적: owner thread에서 제어하는 resident 변화와 probe 실패 재현
+    // 입력: 없음
+    // 출력: 현재 resident와 구분 가능한 peak 또는 미확인
+    [[nodiscard]] std::optional<platform::ProcessMemorySnapshot> snapshot() const override
+    {
+        if (!resident)
+        {
+            return std::nullopt;
+        }
+        return platform::ProcessMemorySnapshot{*resident, 32 * GiB};
+    }
+};
+
+// 목적: 실제 Local admission을 켜고 마지막 판정과 물리 실행 수 관측
+// 입력: last — observer 저장소, limit — 전체 Local 상한
+// 출력: CPU 예약이 없는 test 설정
+[[nodiscard]] ExportSchedulingConfiguration memoryConfiguration(ExportLocalAdmissionObservation& last, int limit)
+{
+    auto configuration = makeConfiguration(limit, 1);
     configuration.enforceLocalResourceReserve = true;
     configuration.reservedLogicalProcessors = 0;
-    configuration.memoryReserveBytes = 10 * GiB;
-    configuration.memoryClaimPerJobBytes = 1 * GiB;
-    std::vector<ExportLocalAdmissionObservation> admissions;
-    configuration.localAdmissionObserver = [&](const ExportLocalAdmissionObservation& decision) {
-        admissions.push_back(decision);
+    configuration.localAdmissionObserver = [&](const auto& sample) { last = sample; };
+    return configuration;
+}
+
+TEST(ExportPlacementTest, OversizeHeadWaitsThenRunsAloneBeforeSmallerItem)
+{
+    (void)test::application();
+    MutableSystemMemoryProbe system(11 * GiB);
+    ExportLocalAdmissionObservation last;
+    auto pipeline = std::make_unique<ScriptedExportPipeline>(3, LocalBehavior::BlockUntilReleased);
+    auto* local = pipeline.get();
+    std::atomic_int reads{0};
+    pipeline->header = [&](const auto& source, const auto&) {
+        ++reads;
+        return source.path == QStringLiteral("item-1.arw") ? 100'000'000U : 24'000'000U;
     };
-    auto pipeline = std::make_unique<ScriptedExportPipeline>(1);
-    ScriptedExportPipeline* const local = pipeline.get();
-    ExportOrchestrator orchestrator(std::move(pipeline), {}, &memoryProbe, configuration);
     ExportObservation observation;
+    ExportOrchestrator orchestrator(std::move(pipeline), {}, &system, nullptr, memoryConfiguration(last, 2));
+    observe(orchestrator, observation);
+
+    ASSERT_TRUE(orchestrator.submitExport(makeBatchRequest()).hasValue());
+    ASSERT_TRUE(waitForCondition([&] {
+        return reads == 3 && local->callCount() == 1 && last.nextClaimBytes == 1'700'000'000 && !last.admitted;
+    }));
+    EXPECT_EQ(408'000'000U, last.runningClaimsBytes);
+    EXPECT_EQ(1U, orchestrator.schedulingMetrics().localDispatchAttempts);
+    local->release();
+    ASSERT_TRUE(waitForCondition([&] {
+        return local->callCount() == 2 && last.runningClaimsBytes == 1'700'000'000 &&
+               last.nextClaimBytes == 408'000'000;
+    }));
+    EXPECT_FALSE(last.admitted);
+    local->release(2);
+    ASSERT_TRUE(waitForCondition([&] { return observation.completed.has_value(); }));
+    EXPECT_EQ(1, local->maximumActive());
+    EXPECT_EQ((std::vector<QString>{
+                  QStringLiteral("item-0.arw"), QStringLiteral("item-1.arw"), QStringLiteral("item-2.arw")}),
+              local->startOrder());
+}
+
+TEST(ExportPlacementTest, MixedSourceSizesShareExactlyTheAvailableBudget)
+{
+    (void)test::application();
+    constexpr std::uint64_t Combined = 408'000'000 + 714'000'000;
+    MutableSystemMemoryProbe system(10 * GiB + Combined);
+    ExportLocalAdmissionObservation last;
+    auto pipeline = std::make_unique<ScriptedExportPipeline>(3, LocalBehavior::BlockUntilReleased);
+    auto* local = pipeline.get();
+    pipeline->header = [](const auto& source, const auto&) {
+        if (source.path == QStringLiteral("item-0.arw"))
+        {
+            return 24'000'000U;
+        }
+        return source.path == QStringLiteral("item-1.arw") ? 42'000'000U : 61'000'000U;
+    };
+    ExportObservation observation;
+    ExportOrchestrator orchestrator(std::move(pipeline), {}, &system, nullptr, memoryConfiguration(last, 3));
+    observe(orchestrator, observation);
+    ASSERT_TRUE(orchestrator.submitExport(makeBatchRequest()).hasValue());
+    const int expected = std::clamp(QThread::idealThreadCount(), 1, 2);
+    ASSERT_TRUE(waitForCondition(
+        [&] { return local->callCount() == expected && last.localInFlight == expected && last.nextClaimBytes != 0; }));
+    EXPECT_FALSE(last.admitted);
+    EXPECT_EQ(expected == 2 ? Combined : 408'000'000U, last.runningClaimsBytes);
+    EXPECT_EQ(expected == 2 ? 1'037'000'000U : 714'000'000U, last.nextClaimBytes);
+    local->release(3);
+    ASSERT_TRUE(waitForCondition([&] { return observation.completed.has_value(); }));
+    EXPECT_EQ(3, observation.completed->report.succeededCount);
+}
+
+TEST(ExportPlacementTest, HeaderWindowStopsBehindBlockedHeadAndReadsInEnqueueOrder)
+{
+    (void)test::application();
+    MutableSystemMemoryProbe system(10 * GiB);
+    ExportLocalAdmissionObservation last;
+    auto pipeline = std::make_unique<ScriptedExportPipeline>(1000, LocalBehavior::BlockUntilReleased);
+    const auto* owner = QThread::currentThread();
+    std::atomic_int reads{0};
+    pipeline->header = [&](const auto& source, const auto&) {
+        EXPECT_NE(owner, QThread::currentThread());
+        EXPECT_EQ(QStringLiteral("item-%1.arw").arg(reads.fetch_add(1)), source.path);
+        return 42'000'000U;
+    };
+    ExportOrchestrator orchestrator(std::move(pipeline), {}, &system, nullptr, memoryConfiguration(last, 2));
+    const auto request = orchestrator.submitExport(makeBatchRequest());
+    ASSERT_TRUE(request.hasValue());
+    ASSERT_TRUE(waitForCondition(
+        [&] { return reads >= 3 && last.localInFlight == 1 && last.nextClaimBytes != 0 && !last.admitted; }));
+    EXPECT_EQ(3, reads.load());
+    EXPECT_EQ(1U, orchestrator.schedulingMetrics().localDispatchAttempts);
+    EXPECT_TRUE(orchestrator.cancelExport(request.value()));
+}
+
+TEST(ExportPlacementTest, ShutdownCancelsAndDrainsHeaderBeforePipelineDestruction)
+{
+    (void)test::application();
+    MutableSystemMemoryProbe system(16 * GiB);
+    ExportLocalAdmissionObservation last;
+    std::atomic_bool entered{false}, returned{false};
+    auto pipeline = std::make_unique<ScriptedExportPipeline>(3);
+    pipeline->header = [&](const auto&, const auto& token) {
+        entered = true;
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (!token.isCancellationRequested() && std::chrono::steady_clock::now() < deadline)
+        {
+            QThread::msleep(1);
+        }
+        returned = token.isCancellationRequested();
+        return std::nullopt;
+    };
+    {
+        ExportOrchestrator orchestrator(std::move(pipeline), {}, &system, nullptr, memoryConfiguration(last, 2));
+        ASSERT_TRUE(orchestrator.submitExport(makeBatchRequest()).hasValue());
+        ASSERT_TRUE(waitForCondition([&] { return entered.load(); }));
+        EXPECT_EQ(0U, orchestrator.schedulingMetrics().localDispatchAttempts);
+    }
+    EXPECT_TRUE(returned.load());
+}
+
+TEST(ExportPlacementTest, HeaderExceptionUsesUnknownClaimAndStillExecutes)
+{
+    (void)test::application();
+    MutableSystemMemoryProbe system(16 * GiB);
+    ExportLocalAdmissionObservation last;
+    auto pipeline = std::make_unique<ScriptedExportPipeline>(1, LocalBehavior::BlockUntilReleased);
+    auto* local = pipeline.get();
+    pipeline->header = [](const auto&, const auto&) -> std::optional<std::uint64_t> {
+        throw std::runtime_error("header unavailable");
+    };
+    ExportObservation observation;
+    ExportOrchestrator orchestrator(std::move(pipeline), {}, &system, nullptr, memoryConfiguration(last, 2));
+    observe(orchestrator, observation);
+    ASSERT_TRUE(orchestrator.submitExport(makeBatchRequest()).hasValue());
+    ASSERT_TRUE(waitForCondition([&] { return local->callCount() == 1; }));
+    EXPECT_EQ(7 * GiB / 4, last.runningClaimsBytes);
+    local->release();
+    ASSERT_TRUE(waitForCondition([&] { return observation.completed.has_value(); }));
+    EXPECT_EQ(1, observation.completed->report.succeededCount);
+}
+
+TEST(ExportPlacementTest, ResidentGrowthRecoversOnlyAfterAValidBaselineAndResetsAtIdle)
+{
+    (void)test::application();
+    MutableSystemMemoryProbe system(12 * GiB);
+    LocalResidentProbe process;
+    process.resident = GiB;
+    ExportLocalAdmissionObservation last;
+    auto pipeline = std::make_unique<ScriptedExportPipeline>(2, LocalBehavior::BlockUntilReleased);
+    auto* local = pipeline.get();
+    ExportObservation observation;
+    ExportOrchestrator orchestrator(std::move(pipeline), {}, &system, &process, memoryConfiguration(last, 2));
+    observe(orchestrator, observation);
+    ASSERT_TRUE(orchestrator.submitExport(makeBatchRequest()).hasValue());
+    ASSERT_TRUE(
+        waitForCondition([&] { return last.localInFlight == 1 && last.nextClaimBytes && local->callCount() == 1; }));
+    EXPECT_FALSE(last.admitted);
+    EXPECT_EQ(0U, last.recoveredBytes);
+    EXPECT_EQ(GiB, last.baselineResidentBytes);
+    process.resident = 3 * GiB;
+    const int expected = std::clamp(QThread::idealThreadCount(), 1, 2);
+    ASSERT_TRUE(waitForCondition(
+        [&] { return local->callCount() == expected && (expected == 2 || last.recoveredBytes == 7 * GiB / 4); }));
+    local->release(2);
+    ASSERT_TRUE(waitForCondition([&] { return observation.completed.has_value(); }));
+
+    observation.completed.reset();
+    ASSERT_TRUE(orchestrator.submitExport(makeBatchRequest()).hasValue());
+    ASSERT_TRUE(
+        waitForCondition([&] { return last.localInFlight == 1 && last.nextClaimBytes && local->callCount() == 3; }));
+    EXPECT_EQ(0U, last.recoveredBytes);
+    EXPECT_FALSE(last.admitted);
+    EXPECT_EQ(3 * GiB, last.baselineResidentBytes);
+    process.resident.reset();
+    system.setAvailableBytes(13 * GiB);
+    ASSERT_TRUE(waitForCondition([&] { return last.availableMemoryBytes == 13 * GiB; }));
+    EXPECT_FALSE(last.residentBytes);
+    EXPECT_EQ(0U, last.recoveredBytes);
+    EXPECT_FALSE(last.admitted);
+    local->release(2);
+    ASSERT_TRUE(waitForCondition([&] { return observation.completed.has_value(); }));
+}
+
+// 목적: resource 제약이 있어도 Local batch 전체가 한 번에 하나씩 진행되는지 검증
+// 입력: memoryProbe: 가용 메모리 조회 대상, reservedLogicalProcessors: 예약할 logical CPU 수
+// 출력: 마지막 admission 관측값을 last에 기록
+void expectSerialLocalBatch(const platform::ISystemMemoryProbe* memoryProbe,
+                            const int reservedLogicalProcessors,
+                            ExportLocalAdmissionObservation& last)
+{
+    (void)test::application();
+    ExportSchedulingConfiguration configuration = makeConfiguration(4, 1);
+    configuration.enforceLocalResourceReserve = true;
+    configuration.reservedLogicalProcessors = reservedLogicalProcessors;
+    configuration.localAdmissionObserver = [&](const ExportLocalAdmissionObservation& decision) {
+        if (decision.nextClaimBytes != 0)
+        {
+            last = decision;
+            EXPECT_EQ(decision.localInFlight == 0, decision.admitted);
+        }
+        EXPECT_LE(decision.localInFlight, 1);
+    };
+    auto pipeline = std::make_unique<ScriptedExportPipeline>(3, LocalBehavior::BlockUntilReleased);
+    ScriptedExportPipeline* const local = pipeline.get();
+    ExportObservation observation;
+    ExportOrchestrator orchestrator(std::move(pipeline), {}, memoryProbe, configuration);
     observe(orchestrator, observation);
 
     ASSERT_TRUE(
         orchestrator.submitExport(makeBatchRequest(), makePlacement(ExportPlacementPolicy::LocalOnly)).hasValue());
-    QThread::msleep(50);
-    QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
-    EXPECT_EQ(0, local->callCount());
-    EXPECT_TRUE(std::any_of(admissions.cbegin(), admissions.cend(), [](const auto& decision) {
-        return decision.availableMemoryBytes == 10 * GiB && decision.effectiveSlots == 0 && decision.localInFlight == 0;
-    }));
+    for (int expected = 1; expected <= 3; ++expected)
+    {
+        ASSERT_TRUE(waitForCondition([&]() { return local->callCount() == expected; }));
+        EXPECT_EQ(expected, orchestrator.schedulingMetrics().localDispatchAttempts);
+        local->release();
+    }
+    ASSERT_TRUE(waitForCondition([&]() { return observation.completed.has_value(); }));
+    EXPECT_EQ(3, observation.completed->report.succeededCount);
+    EXPECT_EQ(1, local->maximumActive());
+}
+
+TEST(ExportPlacementTest, LocalBatchProgressesSeriallyAtOrBelowMemoryReserve)
+{
+    for (const auto available : {10 * GiB, 9 * GiB})
+    {
+        SCOPED_TRACE(available);
+        MutableSystemMemoryProbe memoryProbe(available);
+        ExportLocalAdmissionObservation last;
+        expectSerialLocalBatch(&memoryProbe, 0, last);
+        EXPECT_EQ(available, last.availableMemoryBytes);
+        EXPECT_EQ(10 * GiB, last.reserveBytes);
+        EXPECT_EQ(0U, last.recoveredBytes);
+    }
+}
+
+TEST(ExportPlacementTest, LocalBatchProgressesSeriallyWhenMemorySlotsRoundDownToZero)
+{
+    MutableSystemMemoryProbe memoryProbe(11 * GiB - 1);
+    ExportLocalAdmissionObservation last;
+    expectSerialLocalBatch(&memoryProbe, 0, last);
+    EXPECT_EQ(11 * GiB - 1, last.availableMemoryBytes);
+    EXPECT_EQ(7 * GiB / 4, last.nextClaimBytes);
+}
+
+TEST(ExportPlacementTest, LocalBatchProgressesSeriallyWhenMemoryProbeFails)
+{
+    MutableSystemMemoryProbe memoryProbe(std::nullopt);
+    ExportLocalAdmissionObservation last;
+    expectSerialLocalBatch(&memoryProbe, 0, last);
+    EXPECT_FALSE(last.availableMemoryBytes);
+    EXPECT_EQ(0U, last.reserveBytes);
+    EXPECT_EQ(0U, last.recoveredBytes);
+}
+
+TEST(ExportPlacementTest, LocalBatchProgressesSeriallyWithoutMemoryProbe)
+{
+    ExportLocalAdmissionObservation last;
+    expectSerialLocalBatch(nullptr, 0, last);
+    EXPECT_FALSE(last.availableMemoryBytes);
+    EXPECT_EQ(0U, last.reserveBytes);
+    EXPECT_EQ(0U, last.recoveredBytes);
+}
+
+TEST(ExportPlacementTest, LocalBatchProgressesSeriallyWhenProcessorReserveExceedsThreadCount)
+{
+    MutableSystemMemoryProbe memoryProbe(14 * GiB);
+    ExportLocalAdmissionObservation last;
+    expectSerialLocalBatch(&memoryProbe, QThread::idealThreadCount() + 1, last);
+    EXPECT_EQ(14 * GiB, last.availableMemoryBytes);
+    EXPECT_EQ(0, last.cpuSlots);
+    EXPECT_EQ(10 * GiB, last.reserveBytes);
+}
+
+TEST(ExportPlacementTest, LocalBatchUsesAdditionalSlotsWhenMemoryRecovers)
+{
+    (void)test::application();
+    MutableSystemMemoryProbe memoryProbe(10 * GiB);
+    ExportSchedulingConfiguration configuration = makeConfiguration(4, 1);
+    configuration.enforceLocalResourceReserve = true;
+    configuration.reservedLogicalProcessors = 0;
+    ExportLocalAdmissionObservation last;
+    configuration.localAdmissionObserver = [&](const auto& decision) { last = decision; };
+    auto pipeline = std::make_unique<ScriptedExportPipeline>(3, LocalBehavior::BlockUntilReleased);
+    pipeline->header = [](const auto&, const auto&) { return 61'000'000U; };
+    ScriptedExportPipeline* const local = pipeline.get();
+    ExportObservation observation;
+    ExportOrchestrator orchestrator(std::move(pipeline), {}, &memoryProbe, configuration);
+    observe(orchestrator, observation);
+
+    ASSERT_TRUE(
+        orchestrator.submitExport(makeBatchRequest(), makePlacement(ExportPlacementPolicy::LocalOnly)).hasValue());
+    ASSERT_TRUE(
+        waitForCondition([&]() { return local->callCount() == 1 && last.nextClaimBytes != 0 && !last.admitted; }));
+    EXPECT_EQ(1'037'000'000ULL, last.runningClaimsBytes);
+    EXPECT_EQ(1, last.localInFlight);
 
     memoryProbe.setAvailableBytes(12 * GiB);
-    ASSERT_TRUE(waitForCondition([&]() { return observation.completed.has_value(); }, 3000));
-    EXPECT_EQ(1, local->callCount());
-    EXPECT_TRUE(std::any_of(admissions.cbegin(), admissions.cend(), [](const auto& decision) {
-        return decision.availableMemoryBytes == 12 * GiB && decision.memorySlots == 2 && decision.effectiveSlots == 2;
-    }));
+    const int expected = std::clamp(QThread::idealThreadCount(), 1, 2);
+    ASSERT_TRUE(
+        waitForCondition([&]() { return last.availableMemoryBytes == 12 * GiB && local->callCount() == expected; }));
+    EXPECT_EQ(expected * 1'037'000'000ULL, last.runningClaimsBytes);
+    EXPECT_FALSE(last.admitted);
+    EXPECT_EQ(expected, last.localInFlight);
+    local->release(3);
+    ASSERT_TRUE(waitForCondition([&]() { return observation.completed.has_value(); }));
+    EXPECT_EQ(3, observation.completed->report.succeededCount);
+    EXPECT_EQ(expected, local->maximumActive());
 }
 
 }  // namespace

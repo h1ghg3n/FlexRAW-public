@@ -56,6 +56,15 @@ std::unique_ptr<QSettings> previewStorage(const QString& path)
     return std::make_unique<QSettings>(path, QSettings::IniFormat);
 }
 
+// 목적: 기존 Preview lifecycle 회귀의 host 관측값을 2 logical thread로 고정
+// 입력: 격리 저장 ownership과 선택적인 launch override
+// 출력: 실제 Runtime owner; 기본 Auto CPU는 1이며 저장값은 변경하지 않음
+std::unique_ptr<RuntimePreviewResources> previewResources(std::unique_ptr<QSettings> settings,
+                                                          RuntimeResourceLaunchOverrides overrides = {})
+{
+    return std::make_unique<RuntimePreviewResources>(std::move(settings), overrides, false, 2);
+}
+
 // 목적: 같은 pool을 사용하는 실제 FilePreviewPipeline과 resource owner 연결
 // 입력: resources ownership과 test-owned cache 경로
 // 출력: resource client가 실제 Preview에 연결된 ProductRuntime
@@ -71,7 +80,7 @@ TEST(RuntimePreviewResourcesTest, RequiresConsumerAndKeepsOtherFieldsConfiguredO
 {
     QTemporaryDir directory;
     ASSERT_TRUE(directory.isValid());
-    auto resources = std::make_unique<RuntimePreviewResources>(previewStorage(directory.filePath("runtime.ini")));
+    auto resources = previewResources(previewStorage(directory.filePath("runtime.ini")));
     auto* owner = resources.get();
     ASSERT_TRUE(owner->resourceSettings().hasValue());
     EXPECT_EQ(owner->resourceSettings().value().cpuComputePermitsApplication.state,
@@ -100,8 +109,7 @@ TEST(RuntimePreviewResourcesTest, SaveRestartAndEqualEffectiveCapacityUseActualP
     choice.activeRenders = {ResourceLimitMode::Manual, 7};
     choice.profile = RuntimePerformanceProfile::RenderPriority;
     {
-        auto runtime = connectPreview(std::make_unique<RuntimePreviewResources>(previewStorage(path)),
-                                      directory.filePath("cache"));
+        auto runtime = connectPreview(previewResources(previewStorage(path)), directory.filePath("cache"));
         auto* client = runtime->resourceSettingsClient();
         const auto saved = client->saveResourceSettings(choice);
         ASSERT_TRUE(saved.hasValue());
@@ -115,8 +123,7 @@ TEST(RuntimePreviewResourcesTest, SaveRestartAndEqualEffectiveCapacityUseActualP
         EXPECT_EQ(equivalent.value().cpuComputePermitsApplication.state, ResourceSettingsApplicationState::Applied);
         ASSERT_TRUE(client->saveResourceSettings(choice).hasValue());
     }
-    auto runtime =
-        connectPreview(std::make_unique<RuntimePreviewResources>(previewStorage(path)), directory.filePath("cache2"));
+    auto runtime = connectPreview(previewResources(previewStorage(path)), directory.filePath("cache2"));
     const auto reopened = runtime->resourceSettingsClient()->resourceSettings();
     ASSERT_TRUE(reopened.hasValue());
     EXPECT_EQ(reopened.value().cpuComputePermitsApplication.appliedValue, 4U);
@@ -131,9 +138,8 @@ TEST(RuntimePreviewResourcesTest, OverrideMasksSaveAndAutoPreservesRememberedVal
     ASSERT_TRUE(directory.isValid());
     RuntimeResourceLaunchOverrides overrides;
     overrides.cpuComputePermits = ResourceLimitChoice{ResourceLimitMode::Manual, 8};
-    auto runtime = connectPreview(
-        std::make_unique<RuntimePreviewResources>(previewStorage(directory.filePath("runtime.ini")), overrides),
-        directory.filePath("cache"));
+    auto runtime = connectPreview(previewResources(previewStorage(directory.filePath("runtime.ini")), overrides),
+                                  directory.filePath("cache"));
     RuntimeResourceSettingsChoice choice;
     choice.cpuComputePermits = {ResourceLimitMode::Auto, std::numeric_limits<std::uint32_t>::max()};
     const auto saved = runtime->resourceSettingsClient()->saveResourceSettings(choice);
@@ -142,9 +148,8 @@ TEST(RuntimePreviewResourcesTest, OverrideMasksSaveAndAutoPreservesRememberedVal
     EXPECT_EQ(saved.value().cpuComputePermitsApplication.appliedValue, 8U);
     EXPECT_EQ(saved.value().cpuComputePermitsApplication.state, ResourceSettingsApplicationState::Applied);
     EXPECT_EQ(saved.value().effectiveSources.cpuComputePermits, ResourceSettingsValueSource::LaunchOverride);
-    auto noOverride =
-        connectPreview(std::make_unique<RuntimePreviewResources>(previewStorage(directory.filePath("runtime.ini"))),
-                       directory.filePath("cache2"));
+    auto noOverride = connectPreview(previewResources(previewStorage(directory.filePath("runtime.ini"))),
+                                     directory.filePath("cache2"));
     const auto automatic = noOverride->resourceSettingsClient()->resourceSettings();
     ASSERT_TRUE(automatic.hasValue());
     EXPECT_EQ(automatic.value().cpuComputePermitsApplication.appliedValue, 1U);
@@ -157,8 +162,7 @@ TEST(RuntimePreviewResourcesTest, RejectsUnsupportedExecutionRangeWithoutWriting
     QTemporaryDir directory;
     ASSERT_TRUE(directory.isValid());
     const QString path = directory.filePath("runtime.ini");
-    auto runtime =
-        connectPreview(std::make_unique<RuntimePreviewResources>(previewStorage(path)), directory.filePath("cache"));
+    auto runtime = connectPreview(previewResources(previewStorage(path)), directory.filePath("cache"));
     RuntimeResourceSettingsChoice choice;
     choice.cpuComputePermits = {ResourceLimitMode::Manual, std::numeric_limits<std::uint32_t>::max()};
     const auto rejected = runtime->resourceSettingsClient()->saveResourceSettings(choice);
@@ -210,8 +214,7 @@ TEST(RuntimePreviewResourcesTest, WriteFailurePreservesAppliedAndSavedState)
     ASSERT_TRUE(directory.isValid());
     const auto format =
         QSettings::registerFormat("preview-resource-fault", readEmptyPreviewSettings, refusePreviewSettingsWrite);
-    auto resources =
-        std::make_unique<RuntimePreviewResources>(std::make_unique<QSettings>(directory.filePath("fault.ini"), format));
+    auto resources = previewResources(std::make_unique<QSettings>(directory.filePath("fault.ini"), format));
     auto runtime = connectPreview(std::move(resources), directory.filePath("cache"));
     auto* client = runtime->resourceSettingsClient();
     const auto before = client->resourceSettings();
@@ -284,8 +287,7 @@ TEST(RuntimePreviewResourcesTest, RuntimeDrainsWorkerBeforeDestroyingBorrowedPoo
     ASSERT_TRUE(image.save(path));
     RuntimeResourceLaunchOverrides overrides;
     overrides.cpuComputePermits = ResourceLimitChoice{ResourceLimitMode::Manual, 4};
-    auto resources =
-        std::make_unique<RuntimePreviewResources>(previewStorage(directory.filePath("runtime.ini")), overrides);
+    auto resources = previewResources(previewStorage(directory.filePath("runtime.ini")), overrides);
     auto observed = std::make_shared<PreviewDrainObservation>();
     auto pipeline = std::make_unique<DrainPreview>(resources->computePermitPool(), observed);
     auto runtime = std::make_unique<ProductRuntime>(
@@ -331,8 +333,8 @@ TEST(RuntimePreviewResourcesTest, RealPipelineUsesManualGrantsAndPreservesFinalI
         RuntimeResourceLaunchOverrides overrides;
         overrides.cpuComputePermits =
             ResourceLimitChoice{ResourceLimitMode::Manual, static_cast<std::uint32_t>(permits)};
-        auto resources = std::make_unique<RuntimePreviewResources>(
-            previewStorage(directory.filePath(QStringLiteral("cpu%1.ini").arg(permits))), overrides);
+        auto resources =
+            previewResources(previewStorage(directory.filePath(QStringLiteral("cpu%1.ini").arg(permits))), overrides);
         auto* owner = resources.get();
         auto preview = std::make_unique<core::orchestration::FilePreviewPipeline>(
             directory.filePath(QStringLiteral("cache%1").arg(permits)), owner->computePermitPool());

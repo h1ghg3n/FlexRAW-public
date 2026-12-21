@@ -13,7 +13,8 @@
 #include <thread>
 #include <vector>
 
-#include "bounded_float32_neighborhood_detail.h"
+#include "develop_processing_detail.h"
+#include "neighborhood_row_kernels.h"
 
 namespace flexraw::core::develop
 {
@@ -21,16 +22,14 @@ namespace
 {
 
 constexpr int RgbaChannelCount = 4;
+constexpr int RgbChannelCount = 3;
+constexpr int LuminanceChannel = 3;
+constexpr int BufferedChannelCount = 4;
 constexpr int StripeRowCount = 64;
-constexpr float RedLuminanceWeight = 0.2126F;
-constexpr float GreenLuminanceWeight = 0.7152F;
-constexpr float BlueLuminanceWeight = 0.0722F;
-constexpr float MinimumLuminanceForScaling = 0.00001F;
 constexpr std::size_t SrgbChannelValueCount = 256;
 constexpr int MaximumSharpeningKernelRadius = 3;
-
-using detail::Float32Region;
-using detail::LinearRgb;
+// 이웃 조회에는 최대 3 pixel이면 충분하며, 16은 줄 간격을 64 byte 배수로 맞추기 위한 값이다.
+constexpr int RowPadding = 16;
 
 // 목적: 8-bit sRGB channel 전체의 linear-light lookup table 생성
 // 입력: 없음
@@ -48,441 +47,477 @@ using detail::LinearRgb;
 
 const std::array<float, SrgbChannelValueCount> SrgbToLinearLookup = buildSrgbToLinearLookup();
 
-// 목적: linear-light channel을 normalized sRGB 값으로 변환
-// 입력: linearValue — 변환할 linear-light 값
-// 출력: normalized sRGB 값
-[[nodiscard]] float linearToSrgb(float linearValue)
+// 목적: 8-bit sRGB channel을 linear-light로 바꿨다가 되돌린 normalized sRGB 값 준비
+// 입력: 없음
+// 출력: NR/Clarity 없이 Sharpening할 때 std::pow 경로와 bit-exact한 256-entry table
+[[nodiscard]] std::array<float, SrgbChannelValueCount> buildSrgbRoundTripLookup()
 {
-    return linearValue <= 0.0031308F ? linearValue * 12.92F : 1.055F * std::pow(linearValue, 1.0F / 2.4F) - 0.055F;
-}
-
-// 목적: normalized sRGB 값을 8-bit channel로 투영
-// 입력: value — 변환할 normalized 값
-// 출력: clamp와 반올림이 적용된 0~255 값
-[[nodiscard]] unsigned char toChannelValue(float value)
-{
-    return static_cast<unsigned char>(std::clamp(value, 0.0F, 1.0F) * 255.0F + 0.5F);
-}
-
-// 목적: image geometry에 필요한 pixel 수를 overflow 없이 계산
-// 입력: width/rowCount — region geometry
-// 출력: row-major pixel 수
-[[nodiscard]] std::size_t checkedPixelCount(int width, int rowCount)
-{
-    if (width <= 0 || rowCount <= 0)
+    std::array<float, SrgbChannelValueCount> lookup{};
+    for (std::size_t channel = 0; channel < lookup.size(); ++channel)
     {
-        throw std::invalid_argument("Float32 neighborhood region geometry must be positive.");
+        const float linear = SrgbToLinearLookup[channel];
+        const float encoded = linear <= 0.0031308F ? linear * 12.92F : 1.055F * std::pow(linear, 1.0F / 2.4F) - 0.055F;
+        lookup[channel] = std::clamp(encoded, 0.0F, 1.0F);
+    }
+    return lookup;
+}
+
+const std::array<float, SrgbChannelValueCount> SrgbRoundTripLookup = buildSrgbRoundTripLookup();
+
+// 목적: 좌우 여유를 포함한 channel 한 줄의 float 수 계산
+// 입력: width — image 너비
+// 출력: RowPadding 배수인 줄 간격
+[[nodiscard]] std::size_t paddedRowStride(int width)
+{
+    const std::size_t required = static_cast<std::size_t>(width) + 2 * RowPadding;
+    return (required + RowPadding - 1) / RowPadding * RowPadding;
+}
+
+// 다음 단계가 이웃으로 읽는 최근 몇 줄만 channel별로 보관한다.
+class RowWindow
+{
+public:
+    // 목적: 지정한 줄 수만 순환해 쓰는 storage 준비
+    // 입력: width — image 너비, rowCapacity — 동시에 보관할 줄 수, 쓰지 않는 단계는 0
+    // 출력: 비어 있는 window
+    RowWindow(int width, int rowCapacity)
+        : m_stride(paddedRowStride(width)),
+          m_rowCapacity(rowCapacity),
+          m_values(m_stride * static_cast<std::size_t>(rowCapacity) * BufferedChannelCount)
+    {}
+
+    // 목적: 새 row 범위를 처음부터 계산하도록 시작 위치 지정
+    // 입력: firstRow — 다음에 만들 global row
+    // 출력: 이전 범위의 줄을 무효화한 window
+    void restart(int firstRow)
+    {
+        m_nextRow = firstRow;
     }
 
-    const std::size_t unsignedWidth = static_cast<std::size_t>(width);
-    const std::size_t unsignedRows = static_cast<std::size_t>(rowCount);
-    if (unsignedRows > std::numeric_limits<std::size_t>::max() / unsignedWidth)
+    // 목적: 다음에 만들어야 할 global row 조회
+    // 입력: 없음
+    // 출력: 아직 채우지 않은 첫 row
+    [[nodiscard]] int nextRow() const
     {
-        throw std::length_error("Float32 neighborhood region geometry overflows size_t.");
+        return m_nextRow;
     }
-    return unsignedWidth * unsignedRows;
-}
 
-// 목적: global row 좌표를 사용하는 Float32 region pixel offset 계산
-// 입력: region과 global row/column 좌표
-// 출력: region vector의 pixel index
-[[nodiscard]] std::size_t regionOffset(const Float32Region& region, int row, int column)
-{
-    return static_cast<std::size_t>(row - region.firstRow) * static_cast<std::size_t>(region.width) +
-           static_cast<std::size_t>(column);
-}
-
-// 목적: immutable Float32 region pixel 조회
-// 입력: region과 global row/column 좌표
-// 출력: 해당 linear RGB pixel 참조
-[[nodiscard]] const LinearRgb& regionPixel(const Float32Region& region, int row, int column)
-{
-    return region.pixels[regionOffset(region, row, column)];
-}
-
-// 목적: mutable Float32 region pixel 조회
-// 입력: region과 global row/column 좌표
-// 출력: 해당 linear RGB pixel 참조
-[[nodiscard]] LinearRgb& regionPixel(Float32Region& region, int row, int column)
-{
-    return region.pixels[regionOffset(region, row, column)];
-}
-
-// 목적: RGBA8 source의 지정 global row 첫 주소 조회
-// 입력: view와 global row
-// 출력: source row byte pointer
-[[nodiscard]] const unsigned char* sourceRow(const Rgba8NeighborhoodView& view, int row)
-{
-    return view.sourcePixels + static_cast<std::ptrdiff_t>(row) * view.sourceBytesPerLine;
-}
-
-// 목적: RGBA8 destination의 지정 global row 첫 주소 조회
-// 입력: view와 global row
-// 출력: destination row byte pointer
-[[nodiscard]] unsigned char* destinationRow(const Rgba8NeighborhoodView& view, int row)
-{
-    return view.destinationPixels + static_cast<std::ptrdiff_t>(row) * view.destinationBytesPerLine;
-}
-
-// 목적: RGBA8 source의 bounded row 범위를 Float32 linear RGB region으로 변환
-// 입력: view와 half-open global row 범위
-// 출력: 요청 row만 보유한 Float32 region
-[[nodiscard]] Float32Region makeSourceRegion(const Rgba8NeighborhoodView& view, int firstRow, int lastRow)
-{
-    Float32Region result;
-    result.width = view.width;
-    result.firstRow = firstRow;
-    result.rowCount = lastRow - firstRow;
-    result.pixels.resize(checkedPixelCount(result.width, result.rowCount));
-
-    for (int row = firstRow; row < lastRow; ++row)
+    // 목적: 현재 row를 완성하고 다음 row로 이동
+    // 입력: 없음
+    // 출력: 1 증가한 다음 row
+    void finishRow()
     {
-        const unsigned char* pixels = sourceRow(view, row);
-        for (int column = 0; column < view.width; ++column)
+        ++m_nextRow;
+    }
+
+    // 목적: 보관 중인 global row의 channel 줄 조회
+    // 입력: 최근 rowCapacity 안의 row와 channel
+    // 출력: 앞뒤로 RowPadding만큼 접근할 수 있는 줄 pointer
+    [[nodiscard]] float* channel(int row, int channelIndex)
+    {
+        const std::size_t slot = static_cast<std::size_t>(row % m_rowCapacity) * BufferedChannelCount +
+                                 static_cast<std::size_t>(channelIndex);
+        return m_values.data() + slot * m_stride + RowPadding;
+    }
+
+    // 목적: 보관 중인 global row의 RGB 줄을 함께 조회
+    // 입력: 최근 rowCapacity 안의 row
+    // 출력: RGB 줄 pointer
+    [[nodiscard]] detail::ConstRgbRows rgb(int row)
+    {
+        return {channel(row, 0), channel(row, 1), channel(row, 2)};
+    }
+
+private:
+    std::size_t m_stride;
+    int m_rowCapacity;
+    int m_nextRow{0};
+    std::vector<float> m_values;
+};
+
+// worker 하나가 소유한다. 출력 줄에 필요한 앞 단계 줄만 순서대로 만들며 결과는 row 범위를 나누는 방식과 무관하다.
+class NeighborhoodRowPipeline
+{
+public:
+    // 목적: 활성 단계에 필요한 줄 buffer와 worker 전용 scratch 준비
+    // 입력: 검증된 view와 parameter, point-local 줄을 만드는 함수; 모두 pipeline보다 오래 유지
+    // 출력: 여러 row 범위에 재사용할 수 있는 pipeline
+    NeighborhoodRowPipeline(const Rgba8NeighborhoodView& view,
+                            const Float32NeighborhoodParameters& params,
+                            const Rgba8RowPreparer& prepareRow)
+        : m_view(view),
+          m_params(params),
+          m_prepareRow(prepareRow),
+          m_noiseEnabled(params.luminanceNoiseReduction != 0.0F || params.colorNoiseReduction != 0.0F),
+          m_clarityEnabled(params.clarity != 0.0F),
+          m_sharpeningRadius(params.sharpeningAmount != 0.0F ? static_cast<int>(std::lround(params.sharpeningRadius))
+                                                             : 0),
+          m_source(view.width, rowCapacityFor(m_noiseEnabled || m_clarityEnabled)),
+          m_noiseReduced(view.width, m_noiseEnabled ? rowCapacityFor(m_clarityEnabled) : 0),
+          m_clarity(view.width, m_clarityEnabled ? rowCapacityFor(false) : 0),
+          m_preparedRow(static_cast<std::size_t>(view.width) * RgbaChannelCount),
+          m_scratchStride(paddedRowStride(view.width)),
+          m_scratch(m_scratchStride * ScratchRowCount)
+    {}
+
+    // 목적: half-open row 범위의 최종 RGBA8 결과 계산
+    // 입력: firstRow/lastRow — 출력할 global row 범위
+    // 출력: 범위를 모두 쓰면 true, point-local 줄 준비에 실패하면 false
+    [[nodiscard]] bool process(int firstRow, int lastRow)
+    {
+        const int firstClarityRow = std::max(0, firstRow - m_sharpeningRadius);
+        const int firstNoiseRow = std::max(0, firstClarityRow - (m_clarityEnabled ? 1 : 0));
+        m_clarity.restart(firstClarityRow);
+        m_noiseReduced.restart(firstNoiseRow);
+        m_source.restart(std::max(0, firstNoiseRow - (m_noiseEnabled ? 1 : 0)));
+
+        for (int row = firstRow; row < lastRow; ++row)
         {
-            const unsigned char* pixel = pixels + column * RgbaChannelCount;
-            regionPixel(result, row, column) = {
-                SrgbToLinearLookup[pixel[0]],
-                SrgbToLinearLookup[pixel[1]],
-                SrgbToLinearLookup[pixel[2]],
-            };
-        }
-    }
-    return result;
-}
-
-// 목적: linear RGB pixel의 Rec.709 luminance 계산
-// 입력: pixel — linear RGB 값
-// 출력: linear-light luminance
-[[nodiscard]] float luminance(const LinearRgb& pixel)
-{
-    return pixel.red * RedLuminanceWeight + pixel.green * GreenLuminanceWeight + pixel.blue * BlueLuminanceWeight;
-}
-
-// 목적: source halo에서 지정 row 범위의 Clarity 결과 계산
-// 입력: source region, 전체 image 높이, half-open output row 범위와 Clarity 강도
-// 출력: 중간 양자화가 없는 Float32 Clarity region
-[[nodiscard]] Float32Region applyClarity(
-    const Float32Region& source, int imageHeight, int firstRow, int lastRow, float clarity)
-{
-    Float32Region result;
-    result.width = source.width;
-    result.firstRow = firstRow;
-    result.rowCount = lastRow - firstRow;
-    result.pixels.resize(checkedPixelCount(result.width, result.rowCount));
-
-    for (int row = firstRow; row < lastRow; ++row)
-    {
-        for (int column = 0; column < result.width; ++column)
-        {
-            const LinearRgb& sourcePixel = regionPixel(source, row, column);
-            const float sourceLuminance = luminance(sourcePixel);
-            float localLuminance = 0.0F;
-            for (int rowOffset = -1; rowOffset <= 1; ++rowOffset)
+            if (!advanceFinalInput(row + m_sharpeningRadius))
             {
-                const int sampleRow = std::clamp(row + rowOffset, 0, imageHeight - 1);
-                for (int columnOffset = -1; columnOffset <= 1; ++columnOffset)
-                {
-                    const int sampleColumn = std::clamp(column + columnOffset, 0, result.width - 1);
-                    localLuminance += luminance(regionPixel(source, sampleRow, sampleColumn));
-                }
+                return false;
             }
-
-            localLuminance /= 9.0F;
-            const float midtoneWeight = 1.0F - std::abs(sourceLuminance * 2.0F - 1.0F);
-            const float adjustedLuminance =
-                std::clamp(sourceLuminance + (sourceLuminance - localLuminance) * clarity * midtoneWeight, 0.0F, 1.0F);
-            const float luminanceScale =
-                sourceLuminance > MinimumLuminanceForScaling ? adjustedLuminance / sourceLuminance : 1.0F;
-            regionPixel(result, row, column) = {
-                sourcePixel.red * luminanceScale,
-                sourcePixel.green * luminanceScale,
-                sourcePixel.blue * luminanceScale,
-            };
+            if (m_sharpeningRadius == 0)
+            {
+                writeLinearRow(row);
+            }
+            else
+            {
+                writeSharpenedRow(row);
+            }
         }
+        return true;
     }
-    return result;
-}
 
-// 목적: linear Float32 region을 양자화 없이 normalized sRGB Float32로 변환
-// 입력: source — linear RGB region
-// 출력: geometry가 같은 encoded Float32 region
-[[nodiscard]] Float32Region makeEncodedRegion(const Float32Region& source)
-{
-    Float32Region result;
-    result.width = source.width;
-    result.firstRow = source.firstRow;
-    result.rowCount = source.rowCount;
-    result.pixels.resize(source.pixels.size());
-    for (int row = source.firstRow; row < source.firstRow + source.rowCount; ++row)
+private:
+    enum class Consumer : std::uint8_t
     {
-        for (int column = 0; column < source.width; ++column)
-        {
-            const LinearRgb& pixel = regionPixel(source, row, column);
-            regionPixel(result, row, column) = {
-                std::clamp(linearToSrgb(pixel.red), 0.0F, 1.0F),
-                std::clamp(linearToSrgb(pixel.green), 0.0F, 1.0F),
-                std::clamp(linearToSrgb(pixel.blue), 0.0F, 1.0F),
-            };
-        }
-    }
-    return result;
-}
-
-// 목적: normalized sRGB neighborhood의 최대 channel 차이로 sharpening edge weight 계산
-// 입력: source, imageHeight, pixel 좌표와 masking 제어값
-// 출력: 0~1 sharpening edge weight
-[[nodiscard]] float calculateEncodedEdgeWeight(
-    const Float32Region& source, int imageHeight, int row, int column, float masking)
-{
-    if (masking == 0.0F)
-    {
-        return 1.0F;
-    }
-
-    const int left = std::max(column - 1, 0);
-    const int right = std::min(column + 1, source.width - 1);
-    const int top = std::max(row - 1, 0);
-    const int bottom = std::min(row + 1, imageHeight - 1);
-    const LinearRgb& center = regionPixel(source, row, column);
-    const std::array<LinearRgb, 4> neighbors{
-        regionPixel(source, row, left),
-        regionPixel(source, row, right),
-        regionPixel(source, top, column),
-        regionPixel(source, bottom, column),
+        NoiseReduction,
+        Clarity,
+        Sharpening,
+        Output,
     };
-    float maximumDifference = 0.0F;
-    for (const LinearRgb& neighbor : neighbors)
-    {
-        maximumDifference = std::max(maximumDifference, std::abs(center.red - neighbor.red));
-        maximumDifference = std::max(maximumDifference, std::abs(center.green - neighbor.green));
-        maximumDifference = std::max(maximumDifference, std::abs(center.blue - neighbor.blue));
-    }
-    return 1.0F - masking * (1.0F - maximumDifference);
-}
 
-// 목적: 이미 조회한 고정 neighbor를 재사용해 sharpening edge weight 계산
-// 입력: center와 left/right/top/bottom neighbor, masking 제어값
-// 출력: coordinate 재조회 없이 계산한 0~1 sharpening edge weight
-[[nodiscard]] float calculateEncodedEdgeWeightFromNeighbors(const LinearRgb& center,
-                                                            const LinearRgb& left,
-                                                            const LinearRgb& right,
-                                                            const LinearRgb& top,
-                                                            const LinearRgb& bottom,
-                                                            float masking)
-{
-    if (masking == 0.0F)
+    static constexpr int ScratchRowCount = 6;
+
+    // 목적: 다음 단계가 이웃 줄을 읽을 수 있는 window 크기 결정
+    // 입력: feedsThreeByThree — 다음 단계가 NR 또는 Clarity인지 여부
+    // 출력: 동시에 보관할 줄 수
+    [[nodiscard]] int rowCapacityFor(bool feedsThreeByThree) const
     {
-        return 1.0F;
+        return feedsThreeByThree ? 3 : m_sharpeningRadius * 2 + 1;
     }
 
-    float maximumDifference = 0.0F;
-    for (const LinearRgb* neighbor : {&left, &right, &top, &bottom})
+    // 목적: worker 전용 임시 줄 조회
+    // 입력: index — ScratchRowCount 미만의 줄 번호
+    // 출력: 앞뒤로 RowPadding만큼 접근할 수 있는 줄 pointer
+    [[nodiscard]] float* scratch(int index)
     {
-        maximumDifference = std::max(maximumDifference, std::abs(center.red - neighbor->red));
-        maximumDifference = std::max(maximumDifference, std::abs(center.green - neighbor->green));
-        maximumDifference = std::max(maximumDifference, std::abs(center.blue - neighbor->blue));
+        return m_scratch.data() + static_cast<std::size_t>(index) * m_scratchStride + RowPadding;
     }
-    return 1.0F - masking * (1.0F - maximumDifference);
-}
 
-// 목적: linear Float32 core row를 최종 RGBA8 destination에 투영
-// 입력: source region, image view와 half-open core row 범위
-// 출력: non-overlapping destination core row 갱신
-void writeLinearResult(const Float32Region& source, const Rgba8NeighborhoodView& view, int firstRow, int lastRow)
-{
-    for (int row = firstRow; row < lastRow; ++row)
+    // 목적: 활성화된 마지막 linear 단계의 window 선택
+    // 입력: 없음
+    // 출력: Sharpening 또는 최종 projection의 입력
+    [[nodiscard]] RowWindow& finalInput()
     {
-        const unsigned char* originalPixels = sourceRow(view, row);
-        unsigned char* destinationPixels = destinationRow(view, row);
-        for (int column = 0; column < view.width; ++column)
+        if (m_clarityEnabled)
         {
-            const LinearRgb& sourcePixel = regionPixel(source, row, column);
-            const unsigned char* originalPixel = originalPixels + column * RgbaChannelCount;
-            unsigned char* destinationPixel = destinationPixels + column * RgbaChannelCount;
-            destinationPixel[0] = toChannelValue(linearToSrgb(sourcePixel.red));
-            destinationPixel[1] = toChannelValue(linearToSrgb(sourcePixel.green));
-            destinationPixel[2] = toChannelValue(linearToSrgb(sourcePixel.blue));
-            destinationPixel[3] = originalPixel[3];
+            return m_clarity;
         }
+        return m_noiseEnabled ? m_noiseReduced : m_source;
     }
-}
 
-// 목적: normalized sRGB Float32 source에 controlled Sharpening을 적용해 RGBA8 core row에 투영
-// 입력: encoded source, image view, core row 범위와 Sharpening parameter
-// 출력: non-overlapping destination core row 갱신
-void writeSharpeningResult(const Float32Region& source,
-                           const Rgba8NeighborhoodView& view,
-                           int firstRow,
-                           int lastRow,
-                           int kernelRadius,
-                           const Float32NeighborhoodParameters& params)
-{
-    const int kernelDiameter = kernelRadius * 2 + 1;
-    const int broadSampleCount = kernelDiameter * kernelDiameter;
-    const float detailWeight = (params.sharpeningDetail + 1.0F) * 0.5F;
-    for (int row = firstRow; row < lastRow; ++row)
+    // 목적: 최종 단계가 읽을 줄까지 앞 단계를 진행
+    // 입력: lastRow — 포함해야 할 마지막 global row, image 끝을 넘을 수 있음
+    // 출력: 준비되면 true, point-local 줄 준비에 실패하면 false
+    [[nodiscard]] bool advanceFinalInput(int lastRow)
     {
-        const unsigned char* originalPixels = sourceRow(view, row);
-        unsigned char* destinationPixels = destinationRow(view, row);
-        for (int column = 0; column < view.width; ++column)
+        return m_clarityEnabled ? advanceClarity(lastRow) : advanceClarityInput(lastRow);
+    }
+
+    // 목적: Clarity 바로 앞 단계를 진행
+    // 입력: lastRow — 포함해야 할 마지막 global row
+    // 출력: 준비되면 true, point-local 줄 준비에 실패하면 false
+    [[nodiscard]] bool advanceClarityInput(int lastRow)
+    {
+        return m_noiseEnabled ? advanceNoiseReduction(lastRow) : advanceSource(lastRow);
+    }
+
+    // 목적: 마지막 linear 단계의 결과를 읽는 쪽 결정
+    // 입력: 없음
+    // 출력: Sharpening이 켜져 있으면 Sharpening, 아니면 Output
+    [[nodiscard]] Consumer finalConsumer() const
+    {
+        return m_sharpeningRadius > 0 ? Consumer::Sharpening : Consumer::Output;
+    }
+
+    // 목적: 완성된 줄을 읽는 단계에 맞춰 luminance, sRGB 변환과 좌우 여유 준비
+    // 입력: window와 이를 읽는 단계, 값이 이미 sRGB인지 여부
+    // 출력: 다음 단계가 이웃으로 읽을 수 있는 줄
+    void finishRowFor(Consumer consumer, RowWindow& window, bool alreadyEncoded)
+    {
+        const int row = window.nextRow();
+        if (consumer == Consumer::Clarity)
         {
-            const float edgeWeight =
-                calculateEncodedEdgeWeight(source, view.height, row, column, params.sharpeningMasking);
-            const LinearRgb& center = regionPixel(source, row, column);
-            std::array<float, 3> broadSum{};
-            std::array<float, 3> fineSum{};
-            for (int rowOffset = -kernelRadius; rowOffset <= kernelRadius; ++rowOffset)
+            float* luminanceRow = window.channel(row, LuminanceChannel);
+            detail::calculateLuminanceRow(window.rgb(row), luminanceRow, m_view.width);
+            detail::padRowEdges(luminanceRow, m_view.width, 1);
+        }
+        else if (consumer != Consumer::Output)
+        {
+            const bool sharpens = consumer == Consumer::Sharpening;
+            for (int channel = 0; channel < RgbChannelCount; ++channel)
             {
-                const int sampleRow = std::clamp(row + rowOffset, 0, view.height - 1);
-                for (int columnOffset = -kernelRadius; columnOffset <= kernelRadius; ++columnOffset)
+                float* values = window.channel(row, channel);
+                if (sharpens && !alreadyEncoded)
                 {
-                    const int sampleColumn = std::clamp(column + columnOffset, 0, view.width - 1);
-                    const LinearRgb& sample = regionPixel(source, sampleRow, sampleColumn);
-                    broadSum[0] += sample.red;
-                    broadSum[1] += sample.green;
-                    broadSum[2] += sample.blue;
-                    if (kernelRadius > 1 && std::abs(rowOffset) <= 1 && std::abs(columnOffset) <= 1)
-                    {
-                        fineSum[0] += sample.red;
-                        fineSum[1] += sample.green;
-                        fineSum[2] += sample.blue;
-                    }
+                    detail::encodeLinearRow(values, m_view.width);
                 }
+                detail::padRowEdges(values, m_view.width, sharpens ? m_sharpeningRadius : 1);
             }
-
-            const std::array<float, 3> sourceChannels{center.red, center.green, center.blue};
-            const unsigned char* originalPixel = originalPixels + column * RgbaChannelCount;
-            unsigned char* destinationPixel = destinationPixels + column * RgbaChannelCount;
-            for (std::size_t channel = 0; channel < sourceChannels.size(); ++channel)
-            {
-                const float broadSignal =
-                    sourceChannels[channel] - broadSum[channel] / static_cast<float>(broadSampleCount);
-                const float fineSignal = sourceChannels[channel] - fineSum[channel] / 9.0F;
-                const float signal =
-                    kernelRadius == 1 ? broadSignal : broadSignal + (fineSignal - broadSignal) * detailWeight;
-                destinationPixel[channel] =
-                    toChannelValue(sourceChannels[channel] + signal * params.sharpeningAmount * edgeWeight);
-            }
-            destinationPixel[3] = originalPixel[3];
         }
+        window.finishRow();
     }
-}
 
-// 목적: radius 1의 불변 geometry 계산을 제거하되 sample 덧셈 순서 보존
-// 입력: encoded source, image view, core row 범위와 Sharpening parameter
-// 출력: generic radius 1 경로와 bit-exact한 RGBA8 core row
-void writeSharpeningRadiusOne(const Float32Region& source,
-                              const Rgba8NeighborhoodView& view,
-                              int firstRow,
-                              int lastRow,
-                              const Float32NeighborhoodParameters& params)
-{
-    for (int row = firstRow; row < lastRow; ++row)
+    // 목적: point-local RGBA8 결과를 Float32 channel 줄로 변환
+    // 입력: lastRow — 포함해야 할 마지막 global row
+    // 출력: 준비되면 true, point-local 줄 준비에 실패하면 false
+    [[nodiscard]] bool advanceSource(int lastRow)
     {
-        const int top = std::max(row - 1, 0);
-        const int bottom = std::min(row + 1, view.height - 1);
-        const LinearRgb* topPixels = &regionPixel(source, top, 0);
-        const LinearRgb* centerPixels = &regionPixel(source, row, 0);
-        const LinearRgb* bottomPixels = &regionPixel(source, bottom, 0);
-        const unsigned char* originalPixels = sourceRow(view, row);
-        unsigned char* destinationPixels = destinationRow(view, row);
-        for (int column = 0; column < view.width; ++column)
+        Consumer consumer = finalConsumer();
+        if (m_noiseEnabled)
         {
-            const int left = std::max(column - 1, 0);
-            const int right = std::min(column + 1, view.width - 1);
-            const LinearRgb& topLeft = topPixels[left];
-            const LinearRgb& topCenter = topPixels[column];
-            const LinearRgb& topRight = topPixels[right];
-            const LinearRgb& centerLeft = centerPixels[left];
-            const LinearRgb& center = centerPixels[column];
-            const LinearRgb& centerRight = centerPixels[right];
-            const LinearRgb& bottomLeft = bottomPixels[left];
-            const LinearRgb& bottomCenter = bottomPixels[column];
-            const LinearRgb& bottomRight = bottomPixels[right];
-            const float edgeWeight = calculateEncodedEdgeWeightFromNeighbors(
-                center, centerLeft, centerRight, topCenter, bottomCenter, params.sharpeningMasking);
-            std::array<float, 3> broadSum{};
-            const auto accumulate = [&broadSum](const LinearRgb& sample) {
-                broadSum[0] += sample.red;
-                broadSum[1] += sample.green;
-                broadSum[2] += sample.blue;
-            };
-            accumulate(topLeft);
-            accumulate(topCenter);
-            accumulate(topRight);
-            accumulate(centerLeft);
-            accumulate(center);
-            accumulate(centerRight);
-            accumulate(bottomLeft);
-            accumulate(bottomCenter);
-            accumulate(bottomRight);
-
-            const std::array<float, 3> sourceChannels{center.red, center.green, center.blue};
-            const unsigned char* originalPixel = originalPixels + column * RgbaChannelCount;
-            unsigned char* destinationPixel = destinationPixels + column * RgbaChannelCount;
-            for (std::size_t channel = 0; channel < sourceChannels.size(); ++channel)
+            consumer = Consumer::NoiseReduction;
+        }
+        else if (m_clarityEnabled)
+        {
+            consumer = Consumer::Clarity;
+        }
+        // Sharpening만 적용하면 입력이 256개 값뿐이므로 보간 없이 encoded 값을 바로 읽는다.
+        const bool sourceIsEncoded = consumer == Consumer::Sharpening;
+        const std::array<float, SrgbChannelValueCount>& lookup =
+            sourceIsEncoded ? SrgbRoundTripLookup : SrgbToLinearLookup;
+        const int endRow = std::min(lastRow, m_view.height - 1);
+        while (m_source.nextRow() <= endRow)
+        {
+            const int row = m_source.nextRow();
+            if (!m_prepareRow(row, m_preparedRow.data()))
             {
-                const float signal = sourceChannels[channel] - broadSum[channel] / 9.0F;
-                destinationPixel[channel] =
-                    toChannelValue(sourceChannels[channel] + signal * params.sharpeningAmount * edgeWeight);
+                return false;
             }
-            destinationPixel[3] = originalPixel[3];
+            float* red = m_source.channel(row, 0);
+            float* green = m_source.channel(row, 1);
+            float* blue = m_source.channel(row, 2);
+            const std::uint8_t* pixel = m_preparedRow.data();
+            for (int column = 0; column < m_view.width; ++column, pixel += RgbaChannelCount)
+            {
+                red[column] = lookup[pixel[0]];
+                green[column] = lookup[pixel[1]];
+                blue[column] = lookup[pixel[2]];
+            }
+            finishRowFor(consumer, m_source, sourceIsEncoded);
+        }
+        return true;
+    }
+
+    // 목적: source window의 3x3 이웃으로 NR 줄 계산
+    // 입력: lastRow — 포함해야 할 마지막 global row
+    // 출력: 준비되면 true, 앞 단계가 실패하면 false
+    [[nodiscard]] bool advanceNoiseReduction(int lastRow)
+    {
+        const int width = m_view.width;
+        const int endRow = std::min(lastRow, m_view.height - 1);
+        while (m_noiseReduced.nextRow() <= endRow)
+        {
+            const int row = m_noiseReduced.nextRow();
+            if (!advanceSource(row + 1))
+            {
+                return false;
+            }
+            for (int channel = 0; channel < RgbChannelCount; ++channel)
+            {
+                sumNeighborRows(m_source, row, channel, scratch(channel));
+            }
+            float* localLuminance = scratch(3);
+            float* sourceLuminance = scratch(4);
+            float* scale = scratch(5);
+            detail::calculateNoiseReductionScale(m_source.rgb(row),
+                                                 {scratch(0), scratch(1), scratch(2)},
+                                                 m_params.luminanceNoiseReduction,
+                                                 localLuminance,
+                                                 sourceLuminance,
+                                                 scale,
+                                                 width);
+            for (int channel = 0; channel < RgbChannelCount; ++channel)
+            {
+                detail::reduceNoiseInChannel(m_source.channel(row, channel),
+                                             scratch(channel),
+                                             localLuminance,
+                                             sourceLuminance,
+                                             scale,
+                                             m_params.colorNoiseReduction,
+                                             m_noiseReduced.channel(row, channel),
+                                             width);
+            }
+            finishRowFor(m_clarityEnabled ? Consumer::Clarity : finalConsumer(), m_noiseReduced, false);
+        }
+        return true;
+    }
+
+    // 목적: 앞 단계 luminance의 3x3 이웃으로 Clarity 줄 계산
+    // 입력: lastRow — 포함해야 할 마지막 global row
+    // 출력: 준비되면 true, 앞 단계가 실패하면 false
+    [[nodiscard]] bool advanceClarity(int lastRow)
+    {
+        const int width = m_view.width;
+        RowWindow& input = m_noiseEnabled ? m_noiseReduced : m_source;
+        float* columnSums = scratch(0);
+        float* scale = scratch(1);
+        const int endRow = std::min(lastRow, m_view.height - 1);
+        while (m_clarity.nextRow() <= endRow)
+        {
+            const int row = m_clarity.nextRow();
+            if (!advanceClarityInput(row + 1))
+            {
+                return false;
+            }
+            sumNeighborRows(input, row, LuminanceChannel, columnSums);
+            detail::calculateClarityScale(
+                input.channel(row, LuminanceChannel), columnSums, m_params.clarity, scale, width);
+            for (int channel = 0; channel < RgbChannelCount; ++channel)
+            {
+                detail::scaleRow(input.channel(row, channel), scale, m_clarity.channel(row, channel), width);
+            }
+            finishRowFor(finalConsumer(), m_clarity, false);
+        }
+        return true;
+    }
+
+    // 목적: image 위아래 끝을 복제하며 세로 3줄 합 계산
+    // 입력: window와 중심 row, channel
+    // 출력: sums 줄
+    void sumNeighborRows(RowWindow& window, int row, int channel, float* sums)
+    {
+        detail::sumThreeRows(window.channel(std::max(row - 1, 0), channel),
+                             window.channel(row, channel),
+                             window.channel(std::min(row + 1, m_view.height - 1), channel),
+                             sums,
+                             m_view.width);
+    }
+
+    // 목적: Sharpening radius 전체의 세로 합을 좌우 여유까지 계산
+    // 입력: window와 중심 row, channel
+    // 출력: [-radius, width + radius) 범위의 sums 줄
+    void sumRadiusRows(RowWindow& window, int row, int channel, float* sums)
+    {
+        const int radius = m_sharpeningRadius;
+        std::fill(sums - radius, sums + m_view.width + radius, 0.0F);
+        // 이전 합에서 빼고 더하면 오차가 쌓여 row 범위 분할에 따라 결과가 달라지므로 매번 새로 더한다.
+        for (int offset = -radius; offset <= radius; ++offset)
+        {
+            const float* values = window.channel(std::clamp(row + offset, 0, m_view.height - 1), channel);
+            for (int column = -radius; column < m_view.width + radius; ++column)
+            {
+                sums[column] += values[column];
+            }
         }
     }
-}
 
-// 목적: 한 core stripe에서 NR→Clarity→Sharpening 순서와 dynamic halo 유지
-// 입력: RGBA8 view, parameter와 half-open core row 범위
-// 출력: 해당 destination core row 갱신
-void processStripe(const Rgba8NeighborhoodView& view,
-                   const Float32NeighborhoodParameters& params,
-                   int firstRow,
-                   int lastRow)
-{
-    const bool noiseEnabled = params.luminanceNoiseReduction != 0.0F || params.colorNoiseReduction != 0.0F;
-    const bool clarityEnabled = params.clarity != 0.0F;
-    const bool sharpeningEnabled = params.sharpeningAmount != 0.0F;
-    const int sharpeningRadius = sharpeningEnabled ? static_cast<int>(std::lround(params.sharpeningRadius)) : 0;
-    const int clarityFirstRow = std::max(0, firstRow - sharpeningRadius);
-    const int clarityLastRow = std::min(view.height, lastRow + sharpeningRadius);
-    const int noiseFirstRow = std::max(0, clarityFirstRow - (clarityEnabled ? 1 : 0));
-    const int noiseLastRow = std::min(view.height, clarityLastRow + (clarityEnabled ? 1 : 0));
-    const int sourceFirstRow = std::max(0, noiseFirstRow - (noiseEnabled ? 1 : 0));
-    const int sourceLastRow = std::min(view.height, noiseLastRow + (noiseEnabled ? 1 : 0));
-
-    Float32Region current = makeSourceRegion(view, sourceFirstRow, sourceLastRow);
-    if (noiseEnabled)
+    // 목적: alpha를 읽을 source 줄 조회
+    // 입력: row — global row
+    // 출력: RGBA8 source 줄
+    [[nodiscard]] const std::uint8_t* originalRow(int row) const
     {
-        current = detail::applyNoiseReduction(current,
-                                              view.height,
-                                              noiseFirstRow,
-                                              noiseLastRow,
-                                              params.luminanceNoiseReduction,
-                                              params.colorNoiseReduction);
+        return m_view.sourcePixels + static_cast<std::ptrdiff_t>(row) * m_view.sourceBytesPerLine;
     }
 
-    if (clarityEnabled)
+    // 목적: 결과를 쓸 destination 줄 조회
+    // 입력: row — global row
+    // 출력: RGBA8 destination 줄
+    [[nodiscard]] std::uint8_t* outputRow(int row) const
     {
-        current = applyClarity(current, view.height, clarityFirstRow, clarityLastRow, params.clarity);
+        return m_view.destinationPixels + static_cast<std::ptrdiff_t>(row) * m_view.destinationBytesPerLine;
     }
 
-    if (!sharpeningEnabled)
+    // 목적: Sharpening이 없을 때 linear 줄을 최종 RGBA8로 투영
+    // 입력: row — 출력할 global row
+    // 출력: destination row 갱신
+    void writeLinearRow(int row)
     {
-        writeLinearResult(current, view, firstRow, lastRow);
-        return;
+        const detail::ConstRgbRows source = finalInput().rgb(row);
+        const std::uint8_t* original = originalRow(row);
+        std::uint8_t* pixel = outputRow(row);
+        for (int column = 0; column < m_view.width; ++column, original += RgbaChannelCount, pixel += RgbaChannelCount)
+        {
+            pixel[0] = detail::projectLinearToSrgbChannel(source.red[column]);
+            pixel[1] = detail::projectLinearToSrgbChannel(source.green[column]);
+            pixel[2] = detail::projectLinearToSrgbChannel(source.blue[column]);
+            pixel[3] = original[3];
+        }
     }
 
-    current = makeEncodedRegion(current);
-    if (sharpeningRadius == 1)
+    // 목적: normalized sRGB 이웃으로 Sharpening을 적용해 최종 RGBA8로 투영
+    // 입력: row — 출력할 global row
+    // 출력: destination row 갱신
+    void writeSharpenedRow(int row)
     {
-        writeSharpeningRadiusOne(current, view, firstRow, lastRow, params);
+        const int width = m_view.width;
+        RowWindow& input = finalInput();
+        float* fineSums = scratch(0);
+        float* broadSums = scratch(1);
+        float* weights = scratch(2);
+        std::fill(weights, weights + width, 0.0F);
+        if (m_params.sharpeningMasking != 0.0F)
+        {
+            for (int channel = 0; channel < RgbChannelCount; ++channel)
+            {
+                detail::accumulateEdgeDifference(input.channel(std::max(row - 1, 0), channel),
+                                                 input.channel(row, channel),
+                                                 input.channel(std::min(row + 1, m_view.height - 1), channel),
+                                                 weights,
+                                                 width);
+            }
+        }
+        detail::calculateEdgeWeight(weights, m_params.sharpeningMasking, width);
+
+        const detail::WideSharpeningOptions wideOptions{
+            m_sharpeningRadius, m_params.sharpeningAmount, (m_params.sharpeningDetail + 1.0F) * 0.5F};
+        for (int channel = 0; channel < RgbChannelCount; ++channel)
+        {
+            const float* source = input.channel(row, channel);
+            float* result = scratch(3 + channel);
+            if (m_sharpeningRadius == 1)
+            {
+                detail::sharpenRadiusOne(input.channel(std::max(row - 1, 0), channel),
+                                         source,
+                                         input.channel(std::min(row + 1, m_view.height - 1), channel),
+                                         weights,
+                                         m_params.sharpeningAmount,
+                                         result,
+                                         width);
+                continue;
+            }
+            sumNeighborRows(input, row, channel, fineSums);
+            sumRadiusRows(input, row, channel, broadSums);
+            detail::sharpenWideRadius(source, broadSums, fineSums, weights, wideOptions, result, width);
+        }
+        detail::packRgba8Row({scratch(3), scratch(4), scratch(5)}, originalRow(row), outputRow(row), width);
     }
-    else
-    {
-        writeSharpeningResult(current, view, firstRow, lastRow, sharpeningRadius, params);
-    }
-}
+
+    const Rgba8NeighborhoodView& m_view;
+    const Float32NeighborhoodParameters& m_params;
+    const Rgba8RowPreparer& m_prepareRow;
+    bool m_noiseEnabled;
+    bool m_clarityEnabled;
+    int m_sharpeningRadius;
+    RowWindow m_source;
+    RowWindow m_noiseReduced;
+    RowWindow m_clarity;
+    std::vector<std::uint8_t> m_preparedRow;
+    std::size_t m_scratchStride;
+    std::vector<float> m_scratch;
+};
 
 // 목적: caller-owned RGBA8 view와 execution bound 불변조건 검증
 // 입력: view와 Float32 neighborhood parameter
@@ -531,7 +566,9 @@ int boundedFloat32NeighborhoodTaskCount(int imageHeight)
     return 1 + (imageHeight - 1) / StripeRowCount;
 }
 
-void applyBoundedFloat32Neighborhood(const Rgba8NeighborhoodView& view, const Float32NeighborhoodParameters& params)
+bool applyBoundedFloat32Neighborhood(const Rgba8NeighborhoodView& view,
+                                     const Float32NeighborhoodParameters& params,
+                                     const Rgba8RowPreparer& prepareRow)
 {
     validateInputs(view, params);
     if (params.luminanceNoiseReduction == 0.0F && params.colorNoiseReduction == 0.0F && params.clarity == 0.0F &&
@@ -539,49 +576,56 @@ void applyBoundedFloat32Neighborhood(const Rgba8NeighborhoodView& view, const Fl
     {
         throw std::invalid_argument("Float32 neighborhood requires an enabled stage.");
     }
+    if (!prepareRow)
+    {
+        throw std::invalid_argument("Float32 neighborhood row preparer is empty.");
+    }
 
     const int stripeCount = boundedFloat32NeighborhoodTaskCount(view.height);
     const int activeWorkers = std::min(params.grantedCpuPermits, stripeCount);
+    if (activeWorkers == 1)
+    {
+        // 나누지 않으면 stripe 경계에서 앞 단계 줄을 다시 계산하지 않는다.
+        return NeighborhoodRowPipeline(view, params, prepareRow).process(0, view.height);
+    }
+
     std::atomic<int> nextStripe{0};
     std::atomic<bool> failed{false};
     std::mutex errorMutex;
     std::exception_ptr firstError;
 
     const auto processNextStripes = [&] {
-        while (!failed.load(std::memory_order_relaxed))
+        try
         {
-            const int stripe = nextStripe.fetch_add(1, std::memory_order_relaxed);
-            if (stripe >= stripeCount)
+            NeighborhoodRowPipeline pipeline(view, params, prepareRow);
+            while (!failed.load(std::memory_order_relaxed))
             {
-                return;
-            }
-
-            try
-            {
-                const int firstRow = stripe * StripeRowCount;
-                const int lastRow = std::min(view.height, firstRow + StripeRowCount);
-                processStripe(view, params, firstRow, lastRow);
-            }
-            catch (...)
-            {
+                const int stripe = nextStripe.fetch_add(1, std::memory_order_relaxed);
+                if (stripe >= stripeCount)
                 {
-                    const std::lock_guard lock(errorMutex);
-                    if (firstError == nullptr)
-                    {
-                        firstError = std::current_exception();
-                    }
+                    return;
                 }
-                failed.store(true, std::memory_order_relaxed);
-                return;
+
+                const int firstRow = stripe * StripeRowCount;
+                if (!pipeline.process(firstRow, std::min(view.height, firstRow + StripeRowCount)))
+                {
+                    failed.store(true, std::memory_order_relaxed);
+                }
             }
+        }
+        catch (...)
+        {
+            {
+                const std::lock_guard lock(errorMutex);
+                if (firstError == nullptr)
+                {
+                    firstError = std::current_exception();
+                }
+            }
+            failed.store(true, std::memory_order_relaxed);
         }
     };
 
-    if (activeWorkers == 1)
-    {
-        processNextStripes();
-    }
-    else
     {
         std::vector<std::jthread> workers;
         workers.reserve(static_cast<std::size_t>(activeWorkers));
@@ -595,6 +639,7 @@ void applyBoundedFloat32Neighborhood(const Rgba8NeighborhoodView& view, const Fl
     {
         std::rethrow_exception(firstError);
     }
+    return !failed.load(std::memory_order_relaxed);
 }
 
 }  // namespace flexraw::core::develop

@@ -70,6 +70,7 @@ if(FLEXRAW_ENGINE_STANDALONE)
         enable_testing()
         find_package(GTest CONFIG REQUIRED)
         add_executable(flexraw_engine_tests
+            "${FLEXRAW_REPOSITORY_ROOT}/tests/portable/bayer_demosaic_portable_test.cpp"
             "${FLEXRAW_REPOSITORY_ROOT}/tests/portable/color_processing_portable_test.cpp"
             "${FLEXRAW_REPOSITORY_ROOT}/tests/portable/develop_processing_portable_test.cpp"
             "${FLEXRAW_REPOSITORY_ROOT}/tests/portable/hsl_processing_portable_test.cpp"

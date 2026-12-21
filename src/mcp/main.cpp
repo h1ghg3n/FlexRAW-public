@@ -46,8 +46,12 @@ int runMcpProcess(int argc, char* argv[])
                                            QStringLiteral("path"));
     const QCommandLineOption allowWriteOption(QStringLiteral("allow-write"),
                                               QStringLiteral("Enable explicitly approved write-capable tools."));
+    const QCommandLineOption disableLocalMasksOption(
+        QStringLiteral("disable-local-masks"),
+        QStringLiteral("Do not process saved local masks; photos with masks stay unavailable for editing."));
     parser.addOption(catalogOption);
     parser.addOption(allowWriteOption);
+    parser.addOption(disableLocalMasksOption);
     parser.process(application);
     if (!parser.isSet(catalogOption) || parser.value(catalogOption).isEmpty())
     {
@@ -55,7 +59,7 @@ int runMcpProcess(int argc, char* argv[])
         return 64;
     }
 
-    flexraw::app::mcp::McpApplicationContext context;
+    flexraw::app::mcp::McpApplicationContext context(!parser.isSet(disableLocalMasksOption));
     const flexraw::core::client::CatalogSessionResult opened =
         context.openExistingCatalog(toStdString(parser.value(catalogOption)));
     if (opened.hasError())

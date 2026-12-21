@@ -26,6 +26,7 @@ gtest_discover_tests(flexraw_portable_contract_tests
 add_executable(flexraw_portable_processing_tests)
 
 target_sources(flexraw_portable_processing_tests PRIVATE
+    bayer_demosaic_portable_test.cpp
     color_processing_portable_test.cpp
     develop_processing_portable_test.cpp
     hsl_processing_portable_test.cpp

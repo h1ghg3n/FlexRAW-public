@@ -20,6 +20,7 @@ target_sources(flexraw_orchestration_tests PRIVATE
     local_mask_export_test.cpp
     export_orchestrator_test.cpp
     export_placement_test.cpp
+    local_export_memory_test.cpp
     preview_orchestrator_test.cpp
     preset_orchestrator_test.cpp
     qt_source_resolution_event_source_test.cpp

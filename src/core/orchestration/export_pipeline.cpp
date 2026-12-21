@@ -15,6 +15,7 @@
 
 #include <QDir>
 #include <QFileInfo>
+#include <QImageReader>
 #include <QMutex>
 #include <QMutexLocker>
 #include <QSet>
@@ -34,6 +35,7 @@
 #include "local_mask_export.h"
 #include "path_identity_service.h"
 #include "raster_source_qt_adapter.h"
+#include "raw_processing.h"
 
 namespace flexraw::core::orchestration
 {
@@ -1007,6 +1009,32 @@ ExportPreparationResult FileExportPipeline::prepare(const ExportRequest& request
             }
         },
         request);
+}
+
+// 목적: Local admission용 원본 면적을 background에서 header만 읽어 조회
+// 입력: source — 준비된 원본, token — request 취소 상태
+// 출력: 원본 pixel 수 또는 미지원·실패·취소 시 빈 값
+std::optional<std::uint64_t> FileExportPipeline::readSourcePixels(const types::FileDescriptor& source,
+                                                                  const types::CancellationToken& token) const
+{
+    if (token.isCancellationRequested())
+    {
+        return std::nullopt;
+    }
+    std::optional<std::uint64_t> pixels;
+    if (source.kind == types::SupportedFileKind::Raw)
+    {
+        pixels = raw::readRawSourcePixels(QFileInfo(source.path).filesystemFilePath());
+    }
+    else if (source.kind == types::SupportedFileKind::RasterImage)
+    {
+        const QSize size = QImageReader(source.path).size();
+        if (!size.isEmpty())
+        {
+            pixels = static_cast<std::uint64_t>(size.width()) * static_cast<std::uint64_t>(size.height());
+        }
+    }
+    return token.isCancellationRequested() ? std::nullopt : pixels;
 }
 
 // 목적: 준비된 file item 하나를 RAW/raster processing leaf로 실행

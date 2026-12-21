@@ -16,7 +16,9 @@
 
 #include "develop_validation_adapter.h"
 #include "export.h"
+#include "local_export_memory.h"
 #include "log.h"
+#include "process_memory_probe.h"
 #include "system_memory_probe.h"
 
 namespace flexraw::core::orchestration
@@ -26,6 +28,31 @@ namespace
 
 constexpr int DefaultMaximumConcurrentExportJobs = 2;
 constexpr int ResourceRecheckMilliseconds = 1000;
+constexpr int MaximumHeaderLookAhead = 16;
+
+// 목적: Platform probe의 미지원·실패·예외를 동일한 관측 불가 상태로 처리
+// 입력: probe — owner thread에서 조회할 system 또는 process probe
+// 출력: 현재 snapshot 또는 빈 값
+template<typename Probe> [[nodiscard]] auto memorySnapshot(const Probe* probe) noexcept -> decltype(probe->snapshot())
+{
+    try
+    {
+        return probe ? probe->snapshot() : std::nullopt;
+    }
+    catch (...)
+    {
+        return std::nullopt;
+    }
+}
+
+// 목적: Local 실행 구간의 resident 증가량 계산에 사용할 현재값 추출
+// 입력: probe — process memory probe
+// 출력: 현재 RSS 또는 조회 실패 시 빈 값
+[[nodiscard]] std::optional<std::uint64_t> residentBytes(const platform::IProcessMemoryProbe* probe)
+{
+    const auto snapshot = memorySnapshot(probe);
+    return snapshot ? std::optional{snapshot->residentBytes} : std::nullopt;
+}
 
 // 목적: file export request의 project-owned value contract 검증
 // 입력: request: 검증할 단일 file 요청
@@ -228,8 +255,8 @@ void validateConfiguration(const ExportSchedulingConfiguration& configuration)
 {
     if (configuration.localSlotLimit <= 0 || configuration.remoteSlotLimit <= 0 ||
         configuration.maximumRemoteDispatchAttempts <= 0 || configuration.reservedLogicalProcessors < 0 ||
-        configuration.memoryClaimPerJobBytes == 0 || configuration.serverBusyCooldown.count() < 0 ||
-        configuration.resourceBusyCooldown.count() < 0 || configuration.connectionFailedCooldown.count() < 0)
+        configuration.serverBusyCooldown.count() < 0 || configuration.resourceBusyCooldown.count() < 0 ||
+        configuration.connectionFailedCooldown.count() < 0)
     {
         throw std::invalid_argument("Export scheduling configuration is invalid.");
     }
@@ -286,19 +313,36 @@ ExportOrchestrator::ExportOrchestrator(std::unique_ptr<IExportPipeline> pipeline
     : ExportOrchestrator(std::move(pipeline), {}, nullptr, makeLegacyConfiguration(maximumConcurrentJobs), parent)
 {}
 
+// 목적: process probe가 없는 기존 호출 경로에 RSS 보정 없이 동일한 정책 적용
+// 입력: pipeline과 Remote port, system probe, scheduling 설정, Qt parent
+// 출력: process probe를 생략한 ExportOrchestrator 객체
+ExportOrchestrator::ExportOrchestrator(std::unique_ptr<IExportPipeline> pipeline,
+                                       std::unique_ptr<IRemoteExportExecutionPort> remotePort,
+                                       const platform::ISystemMemoryProbe* memoryProbe,
+                                       ExportSchedulingConfiguration configuration,
+                                       QObject* parent)
+    : ExportOrchestrator(
+          std::move(pipeline), std::move(remotePort), memoryProbe, nullptr, std::move(configuration), parent)
+{}
+
 // 목적: Local/Remote execution port와 resource-aware scheduling policy 조립
-// 입력: pipeline/remotePort/memoryProbe: injected dependency, configuration: slot/retry/reserve 정책
+// 입력: pipeline과 Remote port, system/process probe, scheduling 설정, Qt parent
 // 출력: LocalOnly/RemoteOnly/Auto 실행이 가능한 ExportOrchestrator 객체
 ExportOrchestrator::ExportOrchestrator(std::unique_ptr<IExportPipeline> pipeline,
                                        std::unique_ptr<IRemoteExportExecutionPort> remotePort,
                                        const platform::ISystemMemoryProbe* memoryProbe,
+                                       const platform::IProcessMemoryProbe* processMemoryProbe,
                                        ExportSchedulingConfiguration configuration,
                                        QObject* parent)
     : QObject(parent),
       m_pipeline(std::move(pipeline)),
       m_remotePort(std::move(remotePort)),
       m_memoryProbe(memoryProbe),
-      m_configuration(std::move(configuration))
+      m_processMemoryProbe(processMemoryProbe),
+      m_configuration(std::move(configuration)),
+      m_headerLookAhead(m_configuration.enforceLocalResourceReserve
+                            ? std::min(m_configuration.localSlotLimit, MaximumHeaderLookAhead)
+                            : 1)
 {
     if (m_pipeline == nullptr)
     {
@@ -311,6 +355,8 @@ ExportOrchestrator::ExportOrchestrator(std::unique_ptr<IExportPipeline> pipeline
     qRegisterMetaType<ExportIssue>();
     m_preparationPool.setObjectName(QStringLiteral("ExportPreparationPool"));
     m_preparationPool.setMaxThreadCount(1);
+    m_headerPool.setObjectName(QStringLiteral("ExportHeaderPool"));
+    m_headerPool.setMaxThreadCount(1);
     m_localPool.setObjectName(QStringLiteral("ExportLocalPool"));
     m_localPool.setMaxThreadCount(m_configuration.localSlotLimit);
     m_remotePool.setObjectName(QStringLiteral("ExportRemotePool"));
@@ -334,6 +380,7 @@ ExportOrchestrator::~ExportOrchestrator()
         request.cancellationSource.requestCancellation();
     }
     m_preparationPool.waitForDone();
+    m_headerPool.waitForDone();
     m_localPool.waitForDone();
     m_remotePool.waitForDone();
     m_jobs.clear();
@@ -516,18 +563,21 @@ void ExportOrchestrator::pump()
         }
     }
 
-    int localLimit = availableLocalSlotLimit();
-    while (m_localInFlight < localLimit)
+    while (true)
     {
         const std::optional<ExportJobId> candidate = findLocalCandidate();
-        if (!candidate.has_value())
+        const auto decision = localAdmission(candidate);
+        if (m_configuration.localAdmissionObserver)
         {
+            m_configuration.localAdmissionObserver(decision);
+        }
+        if (!decision.admitted)
+        {
+            scheduleWakeups(decision.nextClaimBytes != 0);
             break;
         }
         startLocal(*candidate);
-        localLimit = availableLocalSlotLimit();
     }
-    scheduleWakeups();
 }
 
 // 목적: stable enqueue order에서 현재 Remote dispatch 가능한 oldest job 탐색
@@ -556,11 +606,13 @@ std::optional<ExportOrchestrator::ExportJobId> ExportOrchestrator::findRemoteCan
     return std::nullopt;
 }
 
-// 목적: stable enqueue order에서 현재 Local slot을 받을 oldest job 탐색
+// 목적: enqueue 순서로 Local 후보의 header를 준비하고 첫 후보 선택
 // 입력: 없음
 // 출력: candidate JobId 또는 없음
-std::optional<ExportOrchestrator::ExportJobId> ExportOrchestrator::findLocalCandidate() const
+std::optional<ExportOrchestrator::ExportJobId> ExportOrchestrator::findLocalCandidate()
 {
+    std::optional<ExportJobId> oldest;
+    int remaining = m_headerLookAhead;
     for (const ExportJobId jobId : m_enqueueOrder)
     {
         const auto job = m_jobs.constFind(jobId);
@@ -578,9 +630,65 @@ std::optional<ExportOrchestrator::ExportJobId> ExportOrchestrator::findLocalCand
         {
             continue;
         }
-        return jobId;
+        oldest = oldest.value_or(jobId);
+        prepareLocalClaim(jobId, request->cancellationSource.token());
+        if (request->requestedLocalLimit > 0)
+        {
+            remaining = std::min(remaining, request->requestedLocalLimit - request->localInFlight);
+        }
+        if (--remaining == 0)
+        {
+            break;
+        }
     }
-    return std::nullopt;
+    return oldest;
+}
+
+// 목적: Local 후보의 원본 header 조회를 한 번만 예약
+// 입력: jobId — enqueue 순서의 후보, token — request 취소 상태
+// 출력: background 조회 완료 시 owner thread에서 claim 확정과 pump 재개
+void ExportOrchestrator::prepareLocalClaim(const ExportJobId jobId, types::CancellationToken token)
+{
+    auto job = m_jobs.find(jobId);
+    if (!m_configuration.enforceLocalResourceReserve)
+    {
+        job->localClaimBytes = localExportClaimBytes(std::nullopt);
+        return;
+    }
+    if (job->headerPending || job->localClaimBytes || m_headerReadsInFlight >= m_headerLookAhead)
+    {
+        return;
+    }
+    job->headerPending = true;
+    ++m_headerReadsInFlight;
+    m_headerPool.start([this, jobId, token, source = job->item.request.source] {
+        std::optional<std::uint64_t> pixels;
+        try
+        {
+            if (!token.isCancellationRequested())
+            {
+                pixels = m_pipeline->readSourcePixels(source, token);
+            }
+        }
+        catch (...)
+        {
+            // 추정 실패가 실제 Export 결과를 결정하지 않도록 미확인 크기를 사용한다.
+        }
+        (void)QMetaObject::invokeMethod(
+            this,
+            [this, jobId, pixels, token] {
+                --m_headerReadsInFlight;
+                auto pending = m_jobs.find(jobId);
+                if (pending != m_jobs.end())
+                {
+                    pending->headerPending = false;
+                    pending->localClaimBytes =
+                        localExportClaimBytes(token.isCancellationRequested() ? std::nullopt : pixels);
+                }
+                pump();
+            },
+            Qt::QueuedConnection);
+    });
 }
 
 // 목적: Queued item 하나를 Local owner에게 제출
@@ -602,6 +710,11 @@ void ExportOrchestrator::startLocal(const ExportJobId jobId)
     job->state = JobState::RunningLocal;
     job->owner = JobOwner::Local;
     ++job->localAttempts;
+    if (m_localInFlight == 0 && m_configuration.enforceLocalResourceReserve)
+    {
+        m_baselineResident = residentBytes(m_processMemoryProbe);
+    }
+    m_runningClaimsBytes += *job->localClaimBytes;
     ++m_localInFlight;
     ++request->localInFlight;
     incrementMetric(job->requestId, &ExportSchedulingMetrics::localDispatchAttempts);
@@ -716,7 +829,12 @@ void ExportOrchestrator::handleLocalFinished(const ExportJobId jobId, ExportItem
     const types::RequestId requestId = job->requestId;
     if (job->owner == JobOwner::Local)
     {
+        m_runningClaimsBytes -= *job->localClaimBytes;
         m_localInFlight = std::max(0, m_localInFlight - 1);
+        if (m_localInFlight == 0)
+        {
+            m_baselineResident.reset();
+        }
         auto request = m_activeRequests.find(requestId);
         if (request != m_activeRequests.end())
         {
@@ -1060,57 +1178,54 @@ bool ExportOrchestrator::hasJobs(const types::RequestId requestId) const
         m_jobs.cbegin(), m_jobs.cend(), [requestId](const ExportJob& job) { return job.requestId == requestId; });
 }
 
-// 목적: 현재 host resource reserve를 반영한 Local hard ceiling 계산
-// 입력: 없음
-// 출력: 새 Local item을 포함해 허용할 total Local in-flight 수
-int ExportOrchestrator::availableLocalSlotLimit() const
+// 목적: 다음 Local 후보의 claim과 현재 host resource로 시작 여부 판정
+// 입력: candidate — 가장 오래된 후보 또는 없음
+// 출력: 시작 가능 여부와 observer용 판정 시점 snapshot
+ExportLocalAdmissionObservation ExportOrchestrator::localAdmission(const std::optional<ExportJobId> candidate) const
 {
-    const auto report = [this](const std::optional<std::uint64_t> available,
-                               const int cpuSlots,
-                               const int memorySlots,
-                               const int limit) {
-        if (m_configuration.localAdmissionObserver)
-        {
-            m_configuration.localAdmissionObserver(
-                {available, m_configuration.localSlotLimit, cpuSlots, memorySlots, limit, m_localInFlight});
-        }
-        return limit;
-    };
+    ExportLocalAdmissionObservation sample;
+    sample.configuredSlots = m_configuration.localSlotLimit;
+    sample.localInFlight = m_localInFlight;
+    sample.runningClaimsBytes = m_runningClaimsBytes;
+    if (!candidate)
+    {
+        return sample;
+    }
+    sample.nextClaimBytes = m_jobs.constFind(*candidate)->localClaimBytes.value_or(0);
+    if (sample.nextClaimBytes == 0)
+    {
+        return sample;
+    }
+    sample.admitted = m_localInFlight < sample.configuredSlots;
     if (!m_configuration.enforceLocalResourceReserve)
     {
-        return report(std::nullopt, -1, -1, m_configuration.localSlotLimit);
+        return sample;
     }
-    if (m_memoryProbe == nullptr)
+    const auto system = memorySnapshot(m_memoryProbe);
+    if (system)
     {
-        return report(std::nullopt, -1, -1, 0);
+        sample.totalMemoryBytes = system->totalBytes;
+        sample.availableMemoryBytes = system->availableBytes;
     }
-    const std::optional<platform::SystemMemorySnapshot> memory = m_memoryProbe->snapshot();
-    if (!memory.has_value() || memory->availableBytes <= m_configuration.memoryReserveBytes)
-    {
-        return report(
-            memory.has_value() ? std::optional<std::uint64_t>(memory->availableBytes) : std::nullopt, -1, -1, 0);
-    }
-
-    const int cpuSlots = std::max(0, QThread::idealThreadCount() - m_configuration.reservedLogicalProcessors);
-    const std::uint64_t memorySlots =
-        (memory->availableBytes - m_configuration.memoryReserveBytes) / m_configuration.memoryClaimPerJobBytes;
-    const int boundedMemorySlots = static_cast<int>(
-        std::min<std::uint64_t>(memorySlots, static_cast<std::uint64_t>(std::numeric_limits<int>::max())));
-    return report(memory->availableBytes,
-                  cpuSlots,
-                  boundedMemorySlots,
-                  std::max(0, std::min({m_configuration.localSlotLimit, cpuSlots, boundedMemorySlots})));
+    sample.baselineResidentBytes = m_baselineResident;
+    sample.residentBytes = m_baselineResident ? residentBytes(m_processMemoryProbe) : std::nullopt;
+    const auto memory = decideLocalExportMemory(
+        system, sample.baselineResidentBytes, sample.residentBytes, sample.runningClaimsBytes, sample.nextClaimBytes);
+    sample.reserveBytes = memory.reserveBytes;
+    sample.recoveredBytes = memory.recoveredBytes;
+    sample.cpuSlots = std::max(0, std::max(0, QThread::idealThreadCount()) - m_configuration.reservedLogicalProcessors);
+    sample.admitted = sample.admitted && m_localInFlight < std::max(1, sample.cpuSlots) && memory.allowed;
+    return sample;
 }
 
 // 목적: cooldown/resource wait 중인 pending item을 위한 non-blocking wakeup 예약
-// 입력: 없음
+// 입력: resourceBlocked — 준비된 Local 후보의 시작이 제한됐는지 여부
 // 출력: earliest cooldown 또는 resource 재확인 timer 설정
-void ExportOrchestrator::scheduleWakeups()
+void ExportOrchestrator::scheduleWakeups(const bool resourceBlocked)
 {
     m_cooldownTimer.stop();
     const auto now = std::chrono::steady_clock::now();
     std::optional<std::chrono::steady_clock::time_point> earliest;
-    bool hasQueuedLocal = false;
     for (const ExportJobId jobId : m_enqueueOrder)
     {
         const auto job = m_jobs.constFind(jobId);
@@ -1122,10 +1237,6 @@ void ExportOrchestrator::scheduleWakeups()
         if (request == m_activeRequests.cend() || request->cancellationPublished)
         {
             continue;
-        }
-        if (request->placement.policy != ExportPlacementPolicy::RemoteOnly)
-        {
-            hasQueuedLocal = true;
         }
         if (job->remoteEligible && request->placement.policy != ExportPlacementPolicy::LocalOnly &&
             job->remoteAttempts < m_configuration.maximumRemoteDispatchAttempts && job->remoteDeferUntil > now &&
@@ -1139,7 +1250,7 @@ void ExportOrchestrator::scheduleWakeups()
         m_cooldownTimer.start(boundedTimerMilliseconds(*earliest - now));
     }
 
-    if (hasQueuedLocal && availableLocalSlotLimit() <= m_localInFlight)
+    if (resourceBlocked)
     {
         if (!m_resourceTimer.isActive())
         {

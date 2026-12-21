@@ -101,6 +101,10 @@ PerformanceSettingsPage::PerformanceSettingsPage(c::IRuntimeResourceSettingsClie
     body->addStretch();
     scroll->setWidget(content);
     layout->addWidget(scroll);
+    auto* restartNotice = new QLabel(tr("Changes take effect the next time Flexraw starts."), this);
+    restartNotice->setObjectName(QStringLiteral("performanceRestartNotice"));
+    restartNotice->setWordWrap(true);
+    layout->addWidget(restartNotice);
     m_status = new QLabel(this);
     m_status->setObjectName(QStringLiteral("performanceStatus"));
     m_status->setWordWrap(true);
@@ -129,17 +133,20 @@ PerformanceSettingsPage::CountControls PerformanceSettingsPage::createCountContr
     auto* description = new QLabel(
         cpu ? tr("Applies to geometry and Develop calculations in the areas listed below. Decode, encode, analysis "
                  "and additional threads used by external libraries are excluded. This does not limit all CPU work in "
-                 "Flexraw. Small limits can delay previews during Local Export.")
+                 "Flexraw. Small limits can delay previews during Local Export. Auto uses available logical threads "
+                 "minus 1 below 8 threads, or minus 2 from 8 threads, with a minimum limit of 1.")
             : tr("All Local Export items share this limit. Actual parallel work may be lower because of individual "
                  "export limits and available CPU/RAM "
-                 "resources. Remote Export and Worker limits are separate."),
+                 "resources. Auto uses logical threads minus 4, between 1 and 24 images. Available and resident memory "
+                 "can reduce the number actually running. Remote Export and Worker limits are separate."),
         controls.group);
+    description->setObjectName(prefix + QStringLiteral("Description"));
     description->setWordWrap(true);
     layout->addRow(description);
     controls.mode = new QComboBox(controls.group);
     controls.mode->setObjectName(prefix + QStringLiteral("Mode"));
     controls.mode->setAccessibleName(cpu ? tr("CPU limit mode") : tr("Local Export limit mode"));
-    controls.mode->addItem(tr("Use default"), static_cast<int>(c::ResourceLimitMode::Auto));
+    controls.mode->addItem(tr("Auto"), static_cast<int>(c::ResourceLimitMode::Auto));
     controls.mode->addItem(tr("Manual"), static_cast<int>(c::ResourceLimitMode::Manual));
     layout->addRow(tr("Saved mode"), controls.mode);
     controls.manual = new QLineEdit(controls.group);
@@ -208,8 +215,8 @@ QString PerformanceSettingsPage::choiceText(const c::ResourceLimitChoice& choice
     if (choice.mode == c::ResourceLimitMode::Manual)
         return choice.rememberedManualValue ? tr("Manual: %1").arg(*choice.rememberedManualValue)
                                             : tr("Manual: no value");
-    return choice.rememberedManualValue ? tr("Use default; stored Manual limit: %1").arg(*choice.rememberedManualValue)
-                                        : tr("Use default; no stored Manual limit");
+    return choice.rememberedManualValue ? tr("Auto; stored Manual limit: %1").arg(*choice.rememberedManualValue)
+                                        : tr("Auto; no stored Manual limit");
 }
 
 QString PerformanceSettingsPage::sourceText(c::ResourceSettingsValueSource source) const
@@ -365,7 +372,11 @@ bool PerformanceSettingsPage::saveSettings()
     m_snapshot = saved.value();
     m_draft = m_snapshot->savedChoice;
     presentSnapshot();
-    m_status->setText(tr("Performance settings saved."));
+    const bool restartRequired =
+        m_snapshot->cpuComputePermitsApplication.state == c::ResourceSettingsApplicationState::PendingRestart ||
+        m_snapshot->activeRendersApplication.state == c::ResourceSettingsApplicationState::PendingRestart;
+    m_status->setText(restartRequired ? tr("Performance settings saved. Restart Flexraw to apply them.")
+                                      : tr("Performance settings saved."));
     return true;
 }
 

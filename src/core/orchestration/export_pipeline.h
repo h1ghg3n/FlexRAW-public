@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <optional>
 
@@ -56,6 +57,15 @@ public:
         return nullptr;
     }
 
+    // 목적: Local admission용 원본 면적을 background에서 header만 읽어 조회
+    // 입력: source — 준비된 원본, token — request 취소 상태
+    // 출력: 원본 pixel 수 또는 미지원·실패·취소 시 빈 값
+    [[nodiscard]] virtual std::optional<std::uint64_t> readSourcePixels(const types::FileDescriptor&,
+                                                                        const types::CancellationToken&) const
+    {
+        return std::nullopt;
+    }
+
     // 목적: Catalog/scan 의존성을 worker 실행 전 immutable file item으로 해석
     // 입력: request: file 또는 batch 요청, cancellationToken: cooperative cancellation 상태
     // 출력: 실행 가능한 item 목록 또는 request 준비 단계 오류
@@ -92,6 +102,12 @@ public:
     {
         return m_compute;
     }
+
+    // 목적: Local admission용 원본 면적을 background에서 header만 읽어 조회
+    // 입력: source — 준비된 원본, token — request 취소 상태
+    // 출력: 원본 pixel 수 또는 미지원·실패·취소 시 빈 값
+    [[nodiscard]] std::optional<std::uint64_t> readSourcePixels(const types::FileDescriptor& source,
+                                                                const types::CancellationToken& token) const override;
 
     // 목적: file 또는 folder request를 resolved immutable item 목록으로 준비
     // 입력: request: file 또는 batch 요청, cancellationToken: cooperative cancellation 상태

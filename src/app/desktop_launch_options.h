@@ -8,13 +8,13 @@ namespace flexraw::app
 
 struct DesktopLaunchOptions
 {
-    bool localMaskEditingAvailable{false};
+    bool localMaskEditingAvailable{true};
     QString isolatedProfileRoot;
 };
 
-// 목적: 명시한 검수 option만 App capability와 소유 profile 값으로 변환
+// 목적: 기본 Mask capability에 opt-out과 독립 검수 profile option을 적용
 // 입력: arguments — executable 이름을 포함한 Qt 처리 후 process arguments
-// 출력: default-off 또는 검증된 opt-in 값; 잘못된 option은 invalid_argument
+// 출력: default-on 또는 opt-out 값과 검증된 profile; 잘못된 option은 invalid_argument
 [[nodiscard]] DesktopLaunchOptions parseDesktopLaunchOptions(const QStringList& arguments);
 
 }  // namespace flexraw::app

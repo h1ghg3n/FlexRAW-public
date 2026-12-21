@@ -26,6 +26,7 @@ namespace flexraw::platform
 {
 class IDisplayProfileService;
 class IPathIdentityService;
+class IProcessMemoryProbe;
 class ISystemMemoryProbe;
 }  // namespace flexraw::platform
 
@@ -75,6 +76,7 @@ private:
     std::unique_ptr<platform::IPathIdentityService> m_pathIdentityService;
     std::unique_ptr<platform::IDisplayProfileService> m_displayProfileService;
     std::unique_ptr<platform::ISystemMemoryProbe> m_systemMemoryProbe;
+    std::unique_ptr<platform::IProcessMemoryProbe> m_processMemoryProbe;
     std::unique_ptr<runtime::ProductRuntime> m_productRuntime;
     std::unique_ptr<core::orchestration::CatalogThumbnailOrchestrator> m_catalogThumbnailOrchestrator;
     std::unique_ptr<QSettings> m_applicationSettings;

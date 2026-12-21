@@ -15,6 +15,7 @@
 #include "catalog_thumbnail_orchestrator.h"
 #include "catalog_thumbnail_pipeline.h"
 #include "current_path_identity_service.h"
+#include "current_process_memory_probe.h"
 #include "current_system_memory_probe.h"
 #include "display_profile_service.h"
 #include "editor_orchestrator.h"
@@ -168,8 +169,6 @@ namespace
     configuration.maximumRemoteDispatchAttempts = 3;
     configuration.enforceLocalResourceReserve = true;
     configuration.reservedLogicalProcessors = 4;
-    configuration.memoryReserveBytes = 10ULL * 1024ULL * 1024ULL * 1024ULL;
-    configuration.memoryClaimPerJobBytes = 1024ULL * 1024ULL * 1024ULL;
     return configuration;
 }
 
@@ -191,7 +190,11 @@ namespace
 // 입력: profile root, App-owned Platform services와 default-off Mask capability
 // 출력: worker보다 오래 사는 resource owner를 가진 ProductRuntime
 [[nodiscard]] std::unique_ptr<runtime::ProductRuntime> createDesktopProductRuntime(
-    const QString& root, platform::IPathIdentityService& paths, platform::ISystemMemoryProbe* memory, bool masks)
+    const QString& root,
+    platform::IPathIdentityService& paths,
+    platform::ISystemMemoryProbe* memory,
+    platform::IProcessMemoryProbe* processMemory,
+    bool masks)
 {
     auto resources = std::make_unique<runtime::RuntimePreviewResources>(
         createRuntimeResourceSettings(root), core::client::RuntimeResourceLaunchOverrides{}, true);
@@ -202,6 +205,7 @@ namespace
         std::make_unique<worker::client::RemoteExportExecutionAdapter>(
             std::make_unique<worker::client::RemoteRenderExecutor>()),
         memory,
+        processMemory,
         productionExportSchedulingConfiguration(resources->localExportSlotLimitForStartup()));
     return std::make_unique<runtime::ProductRuntime>(
         std::move(resources), std::move(preview), std::move(exporter), desktopEditorPersistenceMode(), masks, true);
@@ -225,8 +229,12 @@ ApplicationContext::ApplicationContext(bool localMaskEditingAvailable, const QSt
       m_pathIdentityService(platform::createCurrentPathIdentityService()),
       m_displayProfileService(createDisplayProfileService()),
       m_systemMemoryProbe(platform::createCurrentSystemMemoryProbe()),
-      m_productRuntime(createDesktopProductRuntime(
-          m_isolatedProfileRoot, *m_pathIdentityService, m_systemMemoryProbe.get(), localMaskEditingAvailable)),
+      m_processMemoryProbe(platform::createCurrentProcessMemoryProbe()),
+      m_productRuntime(createDesktopProductRuntime(m_isolatedProfileRoot,
+                                                   *m_pathIdentityService,
+                                                   m_systemMemoryProbe.get(),
+                                                   m_processMemoryProbe.get(),
+                                                   localMaskEditingAvailable)),
       m_catalogThumbnailOrchestrator(std::make_unique<core::orchestration::CatalogThumbnailOrchestrator>(
           std::make_unique<core::orchestration::FileCatalogThumbnailPipeline>())),
       m_applicationSettings(createApplicationSettings(m_isolatedProfileRoot)),

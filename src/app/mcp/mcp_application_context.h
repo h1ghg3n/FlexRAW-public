@@ -34,9 +34,9 @@ class McpApplicationContext final
 {
 public:
     // 목적: UI 없는 local MCP용 Catalog resource owner 생성
-    // 입력: 없음
+    // 입력: localMaskProcessingAvailable: 저장된 Local Mask를 Editor/Export에서 처리할지 여부(기본 on)
     // 출력: 아직 Catalog가 열리지 않은 application context
-    McpApplicationContext();
+    explicit McpApplicationContext(bool localMaskProcessingAvailable = true);
 
     // 목적: Catalog connection과 background resource를 MCP server보다 늦게 정리
     // 입력: 없음

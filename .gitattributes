@@ -13,6 +13,14 @@
 CMakeLists.txt  text
 *.cmake         text
 *.json          text
+
+# Runtime 1B evidence의 working tree와 Git blob hash를 동일하게 유지
+benchmarks/render/evidence/runtime-contention-20261204/*.json text eol=lf
+benchmarks/render/evidence/runtime-contention-20261204/*.csv text eol=lf
+benchmarks/render/evidence/runtime-contention-20261204/reverse-repeat/*.json text eol=lf
+benchmarks/render/evidence/runtime-contention-20261204/reverse-repeat/*.csv text eol=lf
+benchmarks/render/evidence/runtime-shared-compute-20261205/*.json text eol=lf
+benchmarks/render/evidence/runtime-shared-compute-20261205/*.csv text eol=lf
 *.yml           text
 *.yaml          text
 *.toml          text

@@ -71,18 +71,20 @@ PresetPanel::PresetPanel(QWidget* parent) : QWidget(parent)
     m_categoryEdit->setAccessibleName(tr("Preset category"));
     contentLayout->addWidget(m_categoryEdit);
 
-    auto* commandLayout = new QHBoxLayout();
-    commandLayout->setContentsMargins(0, 0, 0, 0);
+    // 좁은 drawer와 폭이 넓은 기본 글꼴(Linux)에서도 label이 생략되지 않도록 한 줄에 button을 두 개까지만 둡니다.
+    // Save는 위 이름/분류 입력에, Apply/Delete는 목록 선택에 대응합니다.
     m_saveButton = new QPushButton(tr("Save"), sectionContent);
     m_saveButton->setObjectName(QStringLiteral("saveCurrentPresetButton"));
+    contentLayout->addWidget(m_saveButton);
+    auto* selectionCommandLayout = new QHBoxLayout();
+    selectionCommandLayout->setContentsMargins(0, 0, 0, 0);
     m_applyButton = new QPushButton(tr("Apply"), sectionContent);
     m_applyButton->setObjectName(QStringLiteral("applyPresetButton"));
     m_removeButton = new QPushButton(tr("Delete"), sectionContent);
     m_removeButton->setObjectName(QStringLiteral("removePresetButton"));
-    commandLayout->addWidget(m_saveButton);
-    commandLayout->addWidget(m_applyButton);
-    commandLayout->addWidget(m_removeButton);
-    contentLayout->addLayout(commandLayout);
+    selectionCommandLayout->addWidget(m_applyButton);
+    selectionCommandLayout->addWidget(m_removeButton);
+    contentLayout->addLayout(selectionCommandLayout);
 
     connect(sectionToggle, &QToolButton::toggled, this, [sectionToggle, sectionContent](bool expanded) {
         sectionContent->setVisible(expanded);

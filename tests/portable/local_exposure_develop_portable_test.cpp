@@ -378,6 +378,22 @@ TEST(LocalExposureDevelopTest, ReportsNonFiniteGainAndFloatResultButAllowsUnderf
     dark.expectAlphaAndPadding();
 }
 
+TEST(LocalExposureDevelopTest, ReportsNonFiniteGainFromNeighborhoodWorkers)
+{
+    const std::array adjustments{fullCoverage(1024.0F)};
+    types::DevelopParams params;
+    params.clarity = 0.3F;
+    for (const int permits : {1, 4})
+    {
+        DevelopTestPixels pixels;
+        const auto input = pixels.source;
+        const auto result = pixels.masked({adjustments, {67, 131}, {0, 0, 67, 131}}, params, permits);
+        ASSERT_TRUE(result.hasError());
+        EXPECT_EQ(result.error().code, DevelopProcessingErrorCode::NonFiniteLocalExposure);
+        EXPECT_EQ(pixels.source, input);
+    }
+}
+
 TEST(LocalExposureDevelopTest, PreservesSubnormalRadiusCenterForOffsetSinglePixelRegion)
 {
     DevelopTestPixels pixels(1, 1);
