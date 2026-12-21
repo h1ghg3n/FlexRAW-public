@@ -12,6 +12,7 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QObject>
 #include <QSemaphore>
 #include <QTemporaryDir>
 #include <QThread>
@@ -1216,15 +1217,20 @@ TEST(EditorOrchestratorTest, FiltersCancelledSelectionBeforePublishingLatestFram
     std::vector<QString> publishedPaths;
     std::vector<types::RequestId> startedRequests;
     std::vector<types::RequestId> cancelledRequests;
-    QObject::connect(&editorOrchestrator, &EditorOrchestrator::previewStarted, [&](types::RequestId requestId) {
-        startedRequests.push_back(requestId);
-    });
-    QObject::connect(&editorOrchestrator, &EditorOrchestrator::previewCancelled, [&](types::RequestId requestId) {
-        cancelledRequests.push_back(requestId);
-    });
-    QObject::connect(&editorOrchestrator, &EditorOrchestrator::previewUpdated, [&](const PreviewResult& result) {
-        publishedPaths.push_back(result.sourcePath);
-    });
+    // Editor teardown의 취소 signal보다 먼저 연결을 끊어 captured buffer의 수명을 지킨다.
+    QObject observationContext;
+    QObject::connect(&editorOrchestrator,
+                     &EditorOrchestrator::previewStarted,
+                     &observationContext,
+                     [&](types::RequestId requestId) { startedRequests.push_back(requestId); });
+    QObject::connect(&editorOrchestrator,
+                     &EditorOrchestrator::previewCancelled,
+                     &observationContext,
+                     [&](types::RequestId requestId) { cancelledRequests.push_back(requestId); });
+    QObject::connect(&editorOrchestrator,
+                     &EditorOrchestrator::previewUpdated,
+                     &observationContext,
+                     [&](const PreviewResult& result) { publishedPaths.push_back(result.sourcePath); });
 
     const std::optional<catalog::CatalogEntry> firstEntry =
         catalog.createEntry(QStringLiteral("first.bmp"), types::SupportedFileKind::RasterImage);
@@ -1267,6 +1273,13 @@ TEST(EditorOrchestratorTest, FiltersCancelledSelectionBeforePublishingLatestFram
 
     ASSERT_EQ(publishedPaths.size(), 1U);
     EXPECT_EQ(publishedPaths.front(), secondEntry->file.path);
+
+    // Completed를 처리하기 전에 수명이 끝나는 pending request의 teardown 순서를 고정한다.
+    editorOrchestrator.beginEdit();
+    types::DevelopParams pendingParams;
+    pendingParams.exposureEv = 0.25F;
+    ASSERT_TRUE(editorOrchestrator.updateDevelopParams(pendingParams, QSize{640, 480}));
+    ASSERT_TRUE(editorOrchestrator.activePreviewContext(client::PreviewFrameRole::Normal).has_value());
 }
 
 TEST(EditorOrchestratorTest, ComparesDefaultDevelopWithoutChangingCurrentEditOrPreview)
